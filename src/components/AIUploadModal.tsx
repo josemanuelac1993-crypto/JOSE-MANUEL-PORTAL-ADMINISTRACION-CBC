@@ -76,6 +76,22 @@ export const AIUploadModal: React.FC<AIUploadModalProps> = ({
         });
       }
 
+      // Save local copy to D:\Proyectos\...\almacenamiento_local\excels_cargados
+      try {
+        const backupReader = new FileReader();
+        backupReader.onload = () => {
+          fetch('/api/local-storage/save-excel', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              fileName: uploadedFile.name,
+              fileData: backupReader.result
+            })
+          }).catch(() => {});
+        };
+        backupReader.readAsDataURL(uploadedFile);
+      } catch {}
+
       const response = await fetch('/api/ai/analyze-document', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

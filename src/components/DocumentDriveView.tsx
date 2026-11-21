@@ -34,7 +34,8 @@ import {
   Loader2,
   FileCheck,
   FileQuestion,
-  Wand2
+  Wand2,
+  FolderOpen
 } from 'lucide-react';
 import { DocumentAssignModal } from './DocumentAssignModal';
 
@@ -293,10 +294,57 @@ export const DocumentDriveView: React.FC<DocumentDriveViewProps> = ({
   };
 
   return (
-    <div className="space-y-6 animate-in fade-in duration-300">
+    <div className="space-y-4 animate-in fade-in duration-300">
       
+      {/* LOCAL STORAGE DISK D: LINKED CARD */}
+      <div className="bg-gradient-to-r from-slate-900 via-slate-800 to-slate-900 text-white rounded-xl p-3.5 sm:p-4 border border-slate-700/80 shadow-xs">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <div className="flex items-center gap-2">
+              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+              <span className="text-[10px] font-extrabold text-emerald-400 uppercase tracking-wider">
+                Almacenamiento Local Vinculado • Disco Local D:
+              </span>
+            </div>
+            <h3 className="text-xs sm:text-sm font-extrabold text-white flex items-center gap-2 font-mono">
+              <HardDrive className="w-3.5 h-3.5 text-teal-400 shrink-0" />
+              <span>D:\Proyectos\JOSE-MANUEL-PORTAL-ADMINISTRACION-CBC\almacenamiento_local</span>
+            </h3>
+            <p className="text-[11px] text-slate-300">
+              Tus documentos, Excels cargados y fotos se guardan físicamente en esta PC, asegurando disponibilidad inmediata sin fallas de almacenamiento.
+            </p>
+          </div>
+
+          <button
+            onClick={async () => {
+              try {
+                await fetch('/api/local-storage/open-folder', { method: 'POST' });
+                showToast('✓ Abriendo carpeta de proyecto en Windows Explorer...');
+              } catch {
+                showToast('Ubicación: D:\\Proyectos\\JOSE-MANUEL-PORTAL-ADMINISTRACION-CBC\\almacenamiento_local');
+              }
+            }}
+            className="bg-teal-600 hover:bg-teal-500 text-white px-3 py-1.5 rounded-lg text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 shrink-0"
+            title="Abrir carpeta en el Explorador de archivos de Windows"
+          >
+            <FolderOpen className="w-3.5 h-3.5" />
+            <span>Abrir Carpeta en Windows</span>
+          </button>
+        </div>
+
+        {/* Subcategories pill indicators */}
+        <div className="mt-2.5 pt-2 border-t border-slate-700/60 flex items-center gap-1.5 flex-wrap text-[10.5px] text-slate-300">
+          <span className="text-slate-400 font-semibold">Subcategorías Locales:</span>
+          <span className="bg-white/10 px-2 py-0.5 rounded font-mono">📁 Oportunidades de Mejora</span>
+          <span className="bg-white/10 px-2 py-0.5 rounded font-mono">📁 Capacitaciones</span>
+          <span className="bg-white/10 px-2 py-0.5 rounded font-mono">📁 Informes Realizados</span>
+          <span className="bg-white/10 px-2 py-0.5 rounded font-mono">📁 Procedimientos</span>
+          <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 px-2 py-0.5 rounded font-mono">📊 Excels Cargados</span>
+        </div>
+      </div>
+
       {/* Top Banner / Breadcrumb & Controls */}
-      <div className="bg-white/85 backdrop-blur-md border border-sky-100 rounded-2xl p-4 sm:p-5 shadow-xs space-y-4">
+      <div className="bg-white/95 backdrop-blur-md border border-slate-200/90 rounded-xl p-3 sm:p-4 shadow-2xs space-y-3">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           
           {/* Breadcrumbs Navigation */}

@@ -3,6 +3,7 @@ import { GoogleGenAI } from '@google/genai';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
+import { exec } from 'child_process';
 import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
 import mammoth from 'mammoth';
@@ -58,15 +59,18 @@ const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const DOCUMENTS_FILE = path.join(DATA_DIR, 'documents.json');
 const FOLDERS_FILE = path.join(DATA_DIR, 'folders.json');
 
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-}
-if (!fs.existsSync(UPLOADS_DIR)) {
-  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-}
-if (!fs.existsSync(BACKUPS_DIR)) {
-  fs.mkdirSync(BACKUPS_DIR, { recursive: true });
-}
+// Local dedicated storage on disk D: for files, documents, Excels and backups
+const LOCAL_STORAGE_BASE = path.join(__dirname, 'almacenamiento_local');
+const LOCAL_EXCELS_DIR = path.join(LOCAL_STORAGE_BASE, 'excels_cargados');
+const LOCAL_REPO_DIR = path.join(LOCAL_STORAGE_BASE, 'repositorio_documentos');
+const LOCAL_EVIDENCE_DIR = path.join(LOCAL_STORAGE_BASE, 'evidencias_cctv');
+const LOCAL_BACKUPS_DIR = path.join(LOCAL_STORAGE_BASE, 'respaldos_datos');
+
+[DATA_DIR, UPLOADS_DIR, BACKUPS_DIR, LOCAL_STORAGE_BASE, LOCAL_EXCELS_DIR, LOCAL_REPO_DIR, LOCAL_EVIDENCE_DIR, LOCAL_BACKUPS_DIR].forEach(dir => {
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+});
 
 const DEFAULT_FOLDERS = [
   {
@@ -221,6 +225,11 @@ function saveIncidents(data: any[]) {
     fs.writeFileSync(DATA_FILE, JSON.stringify(list, null, 2), 'utf-8');
     if (list.length > 0) {
       fs.writeFileSync(BACKUP_FILE, JSON.stringify(list, null, 2), 'utf-8');
+      try {
+        fs.writeFileSync(path.join(LOCAL_BACKUPS_DIR, 'incidents_latest.json'), JSON.stringify(list, null, 2), 'utf-8');
+      } catch (bkErr) {
+        console.warn('Error saving local backup copy:', bkErr);
+      }
     }
 
     // Persist to Google Cloud Firestore asynchronously
@@ -804,10 +813,24 @@ app.post('/api/documents/upload', (req, res) => {
     const safeFileName = `${docId}_${fileName.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
     const filePath = path.join(UPLOADS_DIR, safeFileName);
 
-    // Guardar archivo binario físicamente en disco
+    // Guardar archivo binario físicamente en disco uploads
     const base64Content = fileData.split(',')[1] || fileData;
     const fileBuffer = Buffer.from(base64Content, 'base64');
     fs.writeFileSync(filePath, fileBuffer);
+
+    // Guardar copia física organizada en disco local D: (almacenamiento_local)
+    try {
+      const folderSubDir = path.join(LOCAL_REPO_DIR, folder.name || 'General');
+      if (!fs.existsSync(folderSubDir)) fs.mkdirSync(folderSubDir, { recursive: true });
+      fs.writeFileSync(path.join(folderSubDir, safeFileName), fileBuffer);
+
+      // Si es un archivo Excel (.xlsx, .xls, .csv), almacenar además en excels_cargados
+      if (['.xlsx', '.xls', '.csv'].includes(ext.toLowerCase())) {
+        fs.writeFileSync(path.join(LOCAL_EXCELS_DIR, safeFileName), fileBuffer);
+      }
+    } catch (saveLocalErr) {
+      console.warn('Error saving local copy to D drive:', saveLocalErr);
+    }
 
     const newDoc = {
       id: docId,
@@ -836,6 +859,72 @@ app.post('/api/documents/upload', (req, res) => {
   } catch (err: any) {
     console.error('Error uploading document:', err);
     res.status(500).json({ success: false, error: err.message || 'Error al guardar el archivo.' });
+  }
+});
+
+// Guardar archivo Excel en la carpeta local de almacenamiento (almacenamiento_local/excels_cargados)
+app.post('/api/local-storage/save-excel', (req, res) => {
+  try {
+    const { fileName, fileData } = req.body;
+    if (!fileName || !fileData) {
+      return res.status(400).json({ success: false, error: 'Datos de archivo requeridos' });
+    }
+    const cleanName = `${Date.now()}_${fileName.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+    const base64Content = fileData.split(',')[1] || fileData;
+    const buffer = Buffer.from(base64Content, 'base64');
+    const targetPath = path.join(LOCAL_EXCELS_DIR, cleanName);
+    fs.writeFileSync(targetPath, buffer);
+    res.json({ success: true, fileName: cleanName, path: targetPath });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Abrir carpeta local de almacenamiento en el Explorador de Windows
+app.post('/api/local-storage/open-folder', (req, res) => {
+  try {
+    const folderPath = LOCAL_STORAGE_BASE;
+    exec(`explorer.exe "${folderPath}"`, (err) => {
+      if (err) console.warn('Could not open explorer:', err);
+    });
+    res.json({ success: true, path: folderPath });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Obtener estadísticas y estado del repositorio local en disco D:
+app.get('/api/local-storage/info', (req, res) => {
+  try {
+    const getFolderCount = (dir: string) => {
+      if (!fs.existsSync(dir)) return 0;
+      return fs.readdirSync(dir).length;
+    };
+    const getFilesList = (dir: string) => {
+      if (!fs.existsSync(dir)) return [];
+      return fs.readdirSync(dir).map(f => {
+        const full = path.join(dir, f);
+        const stats = fs.statSync(full);
+        return {
+          name: f,
+          size: stats.size,
+          updatedAt: stats.mtime.toISOString(),
+          isDirectory: stats.isDirectory()
+        };
+      });
+    };
+
+    const info = {
+      basePath: LOCAL_STORAGE_BASE,
+      excelsCount: getFolderCount(LOCAL_EXCELS_DIR),
+      excelsList: getFilesList(LOCAL_EXCELS_DIR),
+      repoCategories: fs.existsSync(LOCAL_REPO_DIR) ? fs.readdirSync(LOCAL_REPO_DIR) : [],
+      evidenceCount: getFolderCount(LOCAL_EVIDENCE_DIR),
+      backupsCount: getFolderCount(LOCAL_BACKUPS_DIR)
+    };
+    res.json({ success: true, info });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
   }
 });
 

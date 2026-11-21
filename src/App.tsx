@@ -20,7 +20,7 @@ import { NewIncidentModal } from './components/NewIncidentModal';
 import { AIUploadModal } from './components/AIUploadModal';
 import { OperatorSwitchModal } from './components/OperatorSwitchModal';
 import { DocumentDriveView } from './components/DocumentDriveView';
-import { AIChatDrawer } from './components/AIChatDrawer';
+import { ClippyWidget } from './components/ClippyWidget';
 import { ExecutiveReportModal } from './components/ExecutiveReportModal';
 import { ExcelBatchModal } from './components/ExcelBatchModal';
 import { GoogleWorkspaceModal } from './components/GoogleWorkspaceModal';
@@ -51,17 +51,17 @@ import {
 } from 'lucide-react';
 
 export default function App() {
-  // Clear all previous caches to guarantee 100% clean startup
-  useEffect(() => {
+  // Hydrate incidents from localStorage immediately to guarantee 100% zero data loss on refresh/login
+  const [incidents, setIncidents] = useState<Incident[]>(() => {
     try {
-      localStorage.removeItem('liderman_incidents_cache');
-      localStorage.removeItem('liderman_incidents_cache_v2');
-      localStorage.removeItem('liderman_incidents_clean_v3');
+      const cached = localStorage.getItem('liderman_incidents_cache_v2');
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
     } catch {}
-  }, []);
-
-  // Initialize clean incidents array (0 records)
-  const [incidents, setIncidents] = useState<Incident[]>(() => []);
+    return [];
+  });
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -121,7 +121,6 @@ export default function App() {
   const [showNewIncidentModal, setShowNewIncidentModal] = useState(false);
   const [showAIUploadModal, setShowAIUploadModal] = useState(false);
   const [showOperatorModal, setShowOperatorModal] = useState(false);
-  const [showAIChatDrawer, setShowAIChatDrawer] = useState(false);
   const [showExecutiveReportModal, setShowExecutiveReportModal] = useState(false);
   const [showExcelBatchModal, setShowExcelBatchModal] = useState(false);
   const [showGoogleWorkspaceModal, setShowGoogleWorkspaceModal] = useState(false);
@@ -180,8 +179,22 @@ export default function App() {
           saveBatchIncidentsToFirestore(serverIncidents, googleUser).catch(() => {});
         }
       } else {
-        // Start completely clean with 0 incidents as requested
-        setIncidents([]);
+        // Fallback to local cache if cloud/server are temporarily empty
+        try {
+          const cached = localStorage.getItem('liderman_incidents_cache_v2');
+          if (cached) {
+            const parsed = JSON.parse(cached);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              setIncidents(parsed);
+              // Sync local data to server
+              fetch('/api/incidents/batch', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ items: parsed })
+              }).catch(() => {});
+            }
+          }
+        } catch { }
       }
     } catch (err: any) {
       console.error('Error fetching incidents:', err);
@@ -790,59 +803,15 @@ export default function App() {
         />
       )}
 
-      {/* Unified AI Assistant Floating Button */}
-      <button
-        onClick={() => setShowAIChatDrawer(true)}
-        className="fixed bottom-6 right-6 z-40 bg-gradient-to-r from-red-600 via-red-500 to-amber-600 hover:from-red-700 hover:to-amber-700 text-white p-3.5 sm:px-4 sm:py-3 rounded-2xl shadow-xl hover:shadow-2xl flex items-center gap-2.5 transition-all hover:scale-105 active:scale-95 border border-white/20 group ring-4 ring-red-500/20"
-        title="Abrir Asistente Virtual IA (Control y Modificación en Tiempo Real)"
-      >
-        <div className="relative">
-          <Bot className="w-5 h-5 text-white animate-pulse" />
-          <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-emerald-400 rounded-full border-2 border-red-600"></span>
-        </div>
-        <div className="hidden sm:flex flex-col text-left">
-          <span className="text-xs font-black leading-tight tracking-tight">Asistente Virtual IA</span>
-          <span className="text-[10px] text-amber-200 font-bold">⚡ Control en Tiempo Real</span>
-        </div>
-      </button>
-
-      {/* AI Chat Assistant Drawer */}
-      <AIChatDrawer
-        isOpen={showAIChatDrawer}
-        onClose={() => setShowAIChatDrawer(false)}
+      {/* Digital Assistant Mascot Widget (Clippy Liderman) */}
+      <ClippyWidget
+        onOpenExecutiveReport={() => setShowExecutiveReportModal(true)}
+        onOpenNewIncident={() => setShowNewIncidentModal(true)}
+        onOpenExcelBatch={() => setShowExcelBatchModal(true)}
         onNavigateToDrive={() => setActiveModule('DRIVE')}
         onNavigateToMatrix={() => setActiveModule('NOVEDADES')}
-        onPlatformModified={(data) => {
-          if (data.updatedIncidents) {
-            setIncidents(data.updatedIncidents);
-          }
-          if (data.updatedDocuments) {
-            setDocuments(data.updatedDocuments);
-          }
-          if (data.executedActions && data.executedActions.length > 0) {
-            data.executedActions.forEach((act: any) => {
-              if (act.type === 'NAVIGATE_UI' && act.payload) {
-                if (act.payload.activeModule) setActiveModule(act.payload.activeModule);
-                if (act.payload.activeMainSection) setActiveMainSection(act.payload.activeMainSection);
-                if (act.payload.activeViewMode) setActiveViewMode(act.payload.activeViewMode);
-                if (act.payload.selectedBranch) setSelectedBranch(act.payload.selectedBranch);
-                if (act.payload.selectedMonth) setSelectedMonth(act.payload.selectedMonth);
-                if (act.payload.openIncidentId && data.updatedIncidents) {
-                  const match = data.updatedIncidents.find((i: any) => i.id === act.payload.openIncidentId);
-                  if (match) setSelectedIncident(match);
-                }
-              }
-              if (act.type === 'CREATE_INCIDENT' && act.incident) {
-                setActiveModule('NOVEDADES');
-                setActiveMainSection(act.incident.mainSection);
-                setSelectedBranch('TODAS');
-                if (act.incident.month) setSelectedMonth(act.incident.month);
-                setSelectedIncident(act.incident);
-              }
-            });
-            showToast('⚡ Modificación realizada en tiempo real por el Asistente');
-          }
-        }}
+        incidentsCount={incidents.length}
+        documentsCount={documents.length}
       />
 
       {/* Footer */}

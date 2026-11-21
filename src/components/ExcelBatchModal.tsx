@@ -80,6 +80,22 @@ export const ExcelBatchModal: React.FC<ExcelBatchModalProps> = ({
       const parsed = parseExcelWorkbookToIncidents(workbook, images);
       setRows(parsed);
 
+      // 4. Save physical copy in D:\Proyectos\...\almacenamiento_local\excels_cargados
+      try {
+        const reader = new FileReader();
+        reader.onload = () => {
+          fetch('/api/local-storage/save-excel', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              fileName: uploadedFile.name,
+              fileData: reader.result
+            })
+          }).catch(() => {});
+        };
+        reader.readAsDataURL(uploadedFile);
+      } catch {}
+
       if (parsed.length === 0) {
         alert('No se encontraron filas con datos de novedades válidos en el archivo Excel.');
       }

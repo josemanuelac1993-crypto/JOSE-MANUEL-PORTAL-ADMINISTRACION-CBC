@@ -60,7 +60,7 @@ export const Header: React.FC<HeaderProps> = ({
   const isAdmin = currentOperator.id === 'usr-admin';
 
   return (
-    <header className="bg-white/90 backdrop-blur-md border-b border-sky-100 sticky top-0 z-40 shadow-[0_4px_20px_-4px_rgba(14,165,233,0.06)]">
+    <header className="bg-white/95 backdrop-blur-md border-b border-slate-200/90 sticky top-0 z-40 shadow-xs">
       {/* Top Banner with Logos and Administrator recognition - Ultra-compact layout for maximum vertical workspace */}
       <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-1 sm:py-1.5">
         <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-1.5 sm:gap-2">
@@ -202,7 +202,7 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
 
         {/* Global Filter Bar (Branch & Month) - Compact Height */}
-        <div className="mt-1 pt-1 border-t border-sky-100/80 flex flex-wrap items-center justify-between gap-1.5 text-xs">
+        <div className="mt-1 pt-1 border-t border-slate-200/90 flex flex-wrap items-center justify-between gap-1.5 text-xs">
           <div className="flex items-center gap-2 text-slate-600">
             <span className="font-semibold text-slate-800 text-[11px]">Filtros:</span>
             

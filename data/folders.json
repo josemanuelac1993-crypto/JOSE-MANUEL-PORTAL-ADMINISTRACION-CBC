@@ -1,0 +1,38 @@
+[
+  {
+    "id": "folder-mejora",
+    "name": "Oportunidades de Mejora",
+    "color": "amber",
+    "icon": "TrendingUp",
+    "description": "Planes de acción, hallazgos, recomendaciones operativas y mejoras de servicio",
+    "createdAt": "2026-11-20T17:20:57.642Z",
+    "isSystem": true
+  },
+  {
+    "id": "folder-capacitaciones",
+    "name": "Capacitaciones",
+    "color": "blue",
+    "icon": "GraduationCap",
+    "description": "Material didáctico, registros de inducción, listas de asistencia y presentaciones de CCTV/SSOMA",
+    "createdAt": "2026-11-20T17:20:57.642Z",
+    "isSystem": true
+  },
+  {
+    "id": "folder-informes",
+    "name": "Informes Realizados",
+    "color": "emerald",
+    "icon": "FileText",
+    "description": "Reportes ejecutivos semanales, minutas mensuales y auditorías de seguridad física",
+    "createdAt": "2026-11-20T17:20:57.642Z",
+    "isSystem": true
+  },
+  {
+    "id": "folder-consignas",
+    "name": "Procedimientos & Consignas",
+    "color": "purple",
+    "icon": "BookOpen",
+    "description": "Protocolos operativos, directrices de consola, instructivos de emergencia y consignas de puesto",
+    "createdAt": "2026-11-20T17:20:57.642Z",
+    "isSystem": true
+  }
+]
