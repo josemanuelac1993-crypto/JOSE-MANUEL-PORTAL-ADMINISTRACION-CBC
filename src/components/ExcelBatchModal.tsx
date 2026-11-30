@@ -124,6 +124,24 @@ export const ExcelBatchModal: React.FC<ExcelBatchModalProps> = ({
     }));
   };
 
+  // Update taxonomy item and automatically sync mainSection, subSection, and classificationType
+  const handleUpdateRowTaxonomy = (tempId: string, selectedItem: string) => {
+    const matchedGroup = TAXONOMY.find(group => group.items.includes(selectedItem));
+    setRows(prev => prev.map(r => {
+      if (r.tempId !== tempId) return r;
+      if (!matchedGroup) {
+        return { ...r, item: selectedItem };
+      }
+      return {
+        ...r,
+        item: selectedItem,
+        mainSection: matchedGroup.mainSection,
+        subSection: matchedGroup.subSection,
+        classificationType: matchedGroup.classificationType,
+      };
+    }));
+  };
+
   // Assign image to a row with immediate server persistence
   const handleAssignExtractedImage = async (tempId: string, dataUrl: string) => {
     try {
@@ -527,7 +545,7 @@ export const ExcelBatchModal: React.FC<ExcelBatchModalProps> = ({
                       <tr>
                         <th className="p-3 w-8 text-center">Sel.</th>
                         <th className="p-3 w-32">Unidad & Ubicación</th>
-                        <th className="p-3 w-40">Tipo & Ítem Taxonomía</th>
+                        <th className="p-3 min-w-[230px] w-60">Tipo & Ítem Taxonomía</th>
                         <th className="p-3">Descripción del Incidente</th>
                         <th className="p-3 w-44">Informa & Acción Adoptada</th>
                         <th className="p-3 w-28">Estado / Severidad</th>
@@ -574,7 +592,7 @@ export const ExcelBatchModal: React.FC<ExcelBatchModalProps> = ({
                           </td>
 
                           {/* Taxonomy Section & Item */}
-                          <td className="p-3 space-y-1">
+                          <td className="p-3 space-y-1.5">
                             <div className="flex items-center gap-1">
                               <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
                                 row.mainSection === 'SEGURIDAD_FISICA' 
@@ -587,9 +605,28 @@ export const ExcelBatchModal: React.FC<ExcelBatchModalProps> = ({
                                 {row.subSection}
                               </span>
                             </div>
-                            <span className="text-xs font-black text-slate-900 block leading-tight">
-                              {row.item}
-                            </span>
+                            <select
+                              value={row.item}
+                              onChange={(e) => handleUpdateRowTaxonomy(row.tempId, e.target.value)}
+                              title="Asignar manualmente el ítem de taxonomía"
+                              className="w-full text-[11px] font-black text-slate-900 bg-slate-50 hover:bg-white focus:bg-white border border-slate-300 focus:border-emerald-500 rounded-lg px-2 py-1.5 leading-tight cursor-pointer transition-colors"
+                            >
+                              {!TAXONOMY.some(g => g.items.includes(row.item)) && row.item && (
+                                <option value={row.item}>{row.item}</option>
+                              )}
+                              {TAXONOMY.map((group) => (
+                                <optgroup
+                                  key={`${group.mainSection}-${group.subSection}-${group.classificationType}`}
+                                  label={`${group.mainSection === 'SEGURIDAD_FISICA' ? 'Seg. Física' : 'SSOMA'} · ${group.subSectionLabel} (${group.classificationType})`}
+                                >
+                                  {group.items.map((itemOption) => (
+                                    <option key={itemOption} value={itemOption}>
+                                      {itemOption}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              ))}
+                            </select>
                             <span className="text-[10px] text-slate-500 block">
                               {row.classificationType}
                             </span>
