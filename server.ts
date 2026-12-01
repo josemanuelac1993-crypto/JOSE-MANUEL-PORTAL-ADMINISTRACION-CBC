@@ -161,16 +161,42 @@ try {
 const INITIAL_INCIDENTS: any[] = [];
 const INCIDENTS_COLLECTION = 'novedades_tesalia_2026';
 
+function deduplicateIncidents(list: any[]): any[] {
+  const seen = new Map<string, any>();
+  for (const item of Array.isArray(list) ? list : []) {
+    if (item && item.id && !seen.has(item.id)) {
+      seen.set(item.id, item);
+    }
+  }
+  return Array.from(seen.values());
+}
+
+function getNextIncidentNumber(list: any[]): number {
+  let maxNum = Array.isArray(list) ? list.length : 0;
+  for (const inc of Array.isArray(list) ? list : []) {
+    const match = typeof inc?.id === 'string' && inc.id.match(/^NOV-\d{4}-(\d+)$/);
+    if (match) {
+      const n = parseInt(match[1], 10);
+      if (!isNaN(n) && n > maxNum) maxNum = n;
+    }
+  }
+  return maxNum + 1;
+}
+
 // Helper to load incidents from Google Cloud Firestore
 async function syncFromFirestore(): Promise<any[]> {
   if (!serverDb) return [];
   try {
     const snap = await getDocsServer(collectionServer(serverDb, INCIDENTS_COLLECTION));
-    const list: any[] = [];
+    const listMap = new Map<string, any>();
     snap.forEach((d: any) => {
       const data = d.data();
-      list.push({ ...data, id: data.id || d.id });
+      const id = data.id || d.id;
+      if (id && !listMap.has(id)) {
+        listMap.set(id, { ...data, id });
+      }
     });
+    const list = Array.from(listMap.values());
     if (list.length > 0) {
       list.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
       try {
@@ -196,7 +222,7 @@ function getIncidents(): any[] {
       const raw = fs.readFileSync(DATA_FILE, "utf-8");
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
-        return parsed;
+        return deduplicateIncidents(parsed);
       }
     } catch (err) {
       console.error("Error reading data file, checking backup:", err);
@@ -209,7 +235,7 @@ function getIncidents(): any[] {
       const rawBackup = fs.readFileSync(BACKUP_FILE, "utf-8");
       const parsedBackup = JSON.parse(rawBackup);
       if (Array.isArray(parsedBackup)) {
-        return parsedBackup;
+        return deduplicateIncidents(parsedBackup);
       }
     } catch (err) {
       console.error("Error reading backup file:", err);
@@ -221,7 +247,7 @@ function getIncidents(): any[] {
 
 function saveIncidents(data: any[]) {
   try {
-    const list = Array.isArray(data) ? data : [];
+    const list = deduplicateIncidents(Array.isArray(data) ? data : []);
     fs.writeFileSync(DATA_FILE, JSON.stringify(list, null, 2), 'utf-8');
     if (list.length > 0) {
       fs.writeFileSync(BACKUP_FILE, JSON.stringify(list, null, 2), 'utf-8');
@@ -541,7 +567,11 @@ app.post('/api/incidents', (req, res) => {
   }
 
   const incidents = getIncidents();
-  const nextNum = incidents.length + 1;
+  const existingIds = new Set(incidents.map((i: any) => i.id));
+  let nextNum = getNextIncidentNumber(incidents);
+  while (existingIds.has(`NOV-2026-${String(nextNum).padStart(3, '0')}`)) {
+    nextNum++;
+  }
   const padNum = String(nextNum).padStart(3, '0');
   
   const created = {
@@ -688,8 +718,19 @@ app.post('/api/incidents/batch', (req, res) => {
       console.warn('Could not write pre-batch snapshot:', snapErr);
     }
 
+    const usedIds = new Set<string>(keepExisting ? incidents.map((i: any) => i.id) : []);
+    let nextNum = keepExisting ? getNextIncidentNumber(incidents) : 1;
+
     const processed = items.map((item, idx) => {
-      const padNum = String(incidents.length + idx + 1).padStart(3, '0');
+      let assignedId = item.id;
+      if (!assignedId) {
+        while (usedIds.has(`NOV-2026-${String(nextNum).padStart(3, '0')}`)) {
+          nextNum++;
+        }
+        assignedId = `NOV-2026-${String(nextNum).padStart(3, '0')}`;
+        nextNum++;
+      }
+      usedIds.add(assignedId);
       
       // Normalize evidence images if provided as base64
       const normalizedImages = Array.isArray(item.evidenceImages)
@@ -697,7 +738,7 @@ app.post('/api/incidents/batch', (req, res) => {
         : [];
 
       return {
-        id: item.id || `NOV-2026-${padNum}`,
+        id: assignedId,
         code: item.code || `IA-${Date.now().toString().slice(-4)}-${idx}`,
         mainSection: item.mainSection || 'SEGURIDAD_FISICA',
         subSection: item.subSection || 'SECURITY',
@@ -734,10 +775,10 @@ app.post('/api/incidents/batch', (req, res) => {
 
     let updatedList: any[] = [];
     if (keepExisting) {
-      // Append new items while keeping all previous data
-      updatedList = [...processed, ...incidents];
+      // Append new items while keeping all previous data without duplicate IDs
+      updatedList = deduplicateIncidents([...processed, ...incidents]);
     } else {
-      updatedList = processed;
+      updatedList = deduplicateIncidents(processed);
     }
 
     saveIncidents(updatedList);

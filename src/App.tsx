@@ -50,6 +50,16 @@ import {
   Bot
 } from 'lucide-react';
 
+const deduplicateIncidents = (list: Incident[]): Incident[] => {
+  const seen = new Map<string, Incident>();
+  for (const item of Array.isArray(list) ? list : []) {
+    if (item?.id && !seen.has(item.id)) {
+      seen.set(item.id, item);
+    }
+  }
+  return Array.from(seen.values());
+};
+
 export default function App() {
   // Hydrate incidents from localStorage immediately to guarantee 100% zero data loss on refresh/login
   const [incidents, setIncidents] = useState<Incident[]>(() => {
@@ -57,7 +67,7 @@ export default function App() {
       const cached = localStorage.getItem('liderman_incidents_cache_v2');
       if (cached) {
         const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed) && parsed.length > 0) return deduplicateIncidents(parsed);
       }
     } catch {}
     return [];
@@ -159,8 +169,10 @@ export default function App() {
         console.warn('[Backend] Error al cargar desde API:', srvErr);
       }
 
-      // Choose most complete dataset
-      const masterList = cloudIncidents.length >= serverIncidents.length ? cloudIncidents : serverIncidents;
+      // Choose most complete dataset (deduplicated by ID)
+      const masterList = deduplicateIncidents(
+        cloudIncidents.length >= serverIncidents.length ? cloudIncidents : serverIncidents
+      );
 
       if (masterList.length > 0) {
         setIncidents(masterList);
@@ -185,12 +197,13 @@ export default function App() {
           if (cached) {
             const parsed = JSON.parse(cached);
             if (Array.isArray(parsed) && parsed.length > 0) {
-              setIncidents(parsed);
+              const cleanCached = deduplicateIncidents(parsed);
+              setIncidents(cleanCached);
               // Sync local data to server
               fetch('/api/incidents/batch', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ items: parsed })
+                body: JSON.stringify({ items: cleanCached })
               }).catch(() => {});
             }
           }
@@ -209,9 +222,10 @@ export default function App() {
     const unsubscribe = subscribeToIncidents(
       (cloudList) => {
         if (Array.isArray(cloudList) && cloudList.length > 0) {
-          setIncidents(cloudList);
+          const cleanList = deduplicateIncidents(cloudList);
+          setIncidents(cleanList);
           try {
-            localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(cloudList));
+            localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(cleanList));
           } catch { }
         }
       },
@@ -325,7 +339,7 @@ export default function App() {
         saveIncidentToFirestore(fullIncident, googleUser).catch(console.warn);
 
         setIncidents(prev => {
-          const updated = [fullIncident, ...prev];
+          const updated = deduplicateIncidents([fullIncident, ...prev]);
           try {
             localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(updated));
           } catch { }
@@ -446,24 +460,29 @@ export default function App() {
   // Import batch incidents from Excel Batch Importer
   const handleImportBatch = async (items: any[], keepExisting: boolean) => {
     try {
-      // 1. Immediately persist to Google Cloud Firestore
-      try {
-        await saveBatchIncidentsToFirestore(items, googleUser);
-        console.log('[Firestore] Lote de novedades guardado con éxito en Firestore.');
-      } catch (fsErr) {
-        console.warn('[Firestore] Error guardando en Firestore:', fsErr);
-      }
-
-      // 2. Also send to backend
+      // 1. Send to backend first so guaranteed unique IDs are assigned
       const res = await fetch('/api/incidents/batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ items, keepExisting })
       });
       const data = await res.json();
-      const updatedList = (data.success && Array.isArray(data.incidents)) 
-        ? data.incidents 
-        : (keepExisting ? [...items, ...incidents] : items);
+      const updatedList = deduplicateIncidents(
+        (data.success && Array.isArray(data.incidents))
+          ? data.incidents
+          : (keepExisting ? [...items, ...incidents] : items)
+      );
+
+      // 2. Persist newly assigned incidents to Google Cloud Firestore
+      try {
+        const itemsToSave = data.success && Array.isArray(data.incidents)
+          ? data.incidents.slice(0, items.length)
+          : updatedList;
+        await saveBatchIncidentsToFirestore(itemsToSave, googleUser);
+        console.log('[Firestore] Lote de novedades guardado con éxito en Firestore.');
+      } catch (fsErr) {
+        console.warn('[Firestore] Error guardando en Firestore:', fsErr);
+      }
 
       setIncidents(updatedList);
       try {
@@ -480,18 +499,20 @@ export default function App() {
   // Restore incidents from Google Drive or local snapshot
   const handleRestoreIncidents = async (restored: Incident[]) => {
     try {
+      const cleanRestored = deduplicateIncidents(restored);
       const res = await fetch('/api/incidents/restore', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ incidents: restored })
+        body: JSON.stringify({ incidents: cleanRestored })
       });
       const data = await res.json();
       if (data.success && Array.isArray(data.incidents)) {
-        setIncidents(data.incidents);
+        const finalRestored = deduplicateIncidents(data.incidents);
+        setIncidents(finalRestored);
         try {
-          localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(data.incidents));
+          localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(finalRestored));
         } catch { }
-        showToast(`✓ Se restauraron ${data.incidents.length} novedades desde el respaldo.`);
+        showToast(`✓ Se restauraron ${finalRestored.length} novedades desde el respaldo.`);
       }
     } catch (err) {
       console.error('Error restoring incidents:', err);

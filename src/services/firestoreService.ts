@@ -51,16 +51,20 @@ export async function fetchIncidentsFromFirestore(): Promise<Incident[]> {
   try {
     const colRef = collection(db, INCIDENTS_COLLECTION);
     const snapshot = await getDocs(colRef);
-    const incidents: Incident[] = [];
+    const incidentMap = new Map<string, Incident>();
 
     snapshot.forEach(docSnap => {
       const data = docSnap.data() as Incident;
-      incidents.push({
-        ...data,
-        id: data.id || docSnap.id
-      });
+      const id = data.id || docSnap.id;
+      if (id && !incidentMap.has(id)) {
+        incidentMap.set(id, {
+          ...data,
+          id
+        });
+      }
     });
 
+    const incidents = Array.from(incidentMap.values());
     // Sort descending by timestamp
     incidents.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
     return incidents;
@@ -112,6 +116,7 @@ export async function saveBatchIncidentsToFirestore(incidents: Incident[], user?
       const batch = writeBatch(db);
 
       for (const incident of chunk) {
+        if (!incident?.id) continue;
         const docRef = doc(db, INCIDENTS_COLLECTION, incident.id);
         const payload: any = {
           ...incident,
@@ -183,14 +188,18 @@ export function subscribeToIncidents(
   return onSnapshot(
     colRef,
     (snapshot) => {
-      const incidents: Incident[] = [];
+      const incidentMap = new Map<string, Incident>();
       snapshot.forEach(docSnap => {
         const data = docSnap.data() as Incident;
-        incidents.push({
-          ...data,
-          id: data.id || docSnap.id
-        });
+        const id = data.id || docSnap.id;
+        if (id && !incidentMap.has(id)) {
+          incidentMap.set(id, {
+            ...data,
+            id
+          });
+        }
       });
+      const incidents = Array.from(incidentMap.values());
       incidents.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
       onUpdate(incidents);
     },
