@@ -458,6 +458,56 @@ export default function App() {
     });
   };
 
+  // Update editable incident fields (e.g., manual title edition)
+  const handleUpdateIncidentFields = async (id: string, updates: Partial<Incident>) => {
+    return new Promise<void>((resolve) => {
+      requireConsoleAuth('editar el título de la novedad', async () => {
+        try {
+          const target = incidents.find(i => i.id === id);
+          if (!target) {
+            resolve();
+            return;
+          }
+
+          const res = await fetch(`/api/incidents/${encodeURIComponent(id)}`, {
+            method: 'PUT',
+            headers: getAuthHeaders(),
+            body: JSON.stringify(updates)
+          });
+          if (res.status === 401) {
+            handleAuthExpired();
+            resolve();
+            return;
+          }
+          const data = await res.json();
+          if (!res.ok || !data.success) {
+            showToast(`⚠️ ${data.error || 'No se pudo actualizar la novedad.'}`);
+            resolve();
+            return;
+          }
+
+          const finalItem: Incident = data.incident || { ...target, ...updates };
+          saveIncidentToFirestore(finalItem, googleUser).catch(console.warn);
+
+          setIncidents(prev => {
+            const list = prev.map(item => item.id === id ? finalItem : item);
+            try {
+              localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(list));
+            } catch { }
+            return list;
+          });
+          setSelectedIncident(finalItem);
+          showToast('✓ Título de la novedad actualizado y respaldado en la nube.');
+        } catch (err) {
+          console.error('Error updating incident fields:', err);
+          showToast('⚠️ Error de conexión al actualizar el título.');
+        } finally {
+          resolve();
+        }
+      });
+    });
+  };
+
   // Add evidence image to incident
   const handleAddEvidenceImage = async (id: string, imageUrl: string) => {
     requireConsoleAuth('adjuntar una foto de evidencia', async () => {
@@ -842,6 +892,7 @@ export default function App() {
       <IncidentModal
         incident={selectedIncident}
         onClose={() => setSelectedIncident(null)}
+        onUpdateIncident={handleUpdateIncidentFields}
         onUpdateStatus={handleUpdateIncidentStatus}
         onAddEvidenceImage={handleAddEvidenceImage}
         onDeleteIncident={handleDeleteIncident}

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Incident, IncidentStatus } from '../types';
 import { compressImageFile } from '../utils/imageCompressor';
 import { generateWordBlob } from '../utils/wordExportHelper';
@@ -19,12 +19,15 @@ import {
   User,
   ChevronDown,
   ChevronUp,
-  Trash2
+  Trash2,
+  Pencil,
+  Check
 } from 'lucide-react';
 
 interface IncidentModalProps {
   incident: Incident | null;
   onClose: () => void;
+  onUpdateIncident?: (id: string, updates: Partial<Incident>) => Promise<void> | void;
   onUpdateStatus?: (id: string, newStatus: IncidentStatus, followUpNote?: string) => void;
   onAddEvidenceImage?: (id: string, imageUrl: string) => void;
   onDeleteIncident?: (id: string) => void;
@@ -36,6 +39,7 @@ interface IncidentModalProps {
 export const IncidentModal: React.FC<IncidentModalProps> = ({
   incident,
   onClose,
+  onUpdateIncident,
   onUpdateStatus,
   onAddEvidenceImage,
   onDeleteIncident,
@@ -43,14 +47,25 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
   onRequireConsoleAuth,
   onAuthError
 }) => {
-  if (!incident) return null;
-
   const [selectedImageIndex, setSelectedImageIndex] = useState(0);
   const [activeImageZoom, setActiveImageZoom] = useState<string | null>(null);
   const [showFollowUps, setShowFollowUps] = useState(false);
   const [newNote, setNewNote] = useState('');
-  const [selectedStatus, setSelectedStatus] = useState<IncidentStatus>(incident.status);
+  const [selectedStatus, setSelectedStatus] = useState<IncidentStatus>(incident?.status || 'ABIERTO');
   const [uploadingImage, setUploadingImage] = useState(false);
+  const [isEditingTitle, setIsEditingTitle] = useState(false);
+  const [editedTitle, setEditedTitle] = useState(incident?.title || '');
+  const [savingTitle, setSavingTitle] = useState(false);
+
+  useEffect(() => {
+    setSelectedImageIndex(0);
+    setSelectedStatus(incident?.status || 'ABIERTO');
+    setIsEditingTitle(false);
+    setEditedTitle(incident?.title || '');
+    setSavingTitle(false);
+  }, [incident?.id, incident?.title, incident?.status]);
+
+  if (!incident) return null;
 
   const images = incident.evidenceImages || [];
   const currentImage = images[selectedImageIndex] || images[0];
@@ -60,6 +75,36 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
       action();
     } else {
       onRequireConsoleAuth(actionLabel, action);
+    }
+  };
+
+  const handleStartEditTitle = () => {
+    runWithAuth('editar el título de la novedad', () => {
+      setEditedTitle(incident.title);
+      setIsEditingTitle(true);
+    });
+  };
+
+  const handleCancelEditTitle = () => {
+    setEditedTitle(incident.title);
+    setIsEditingTitle(false);
+  };
+
+  const handleSaveTitle = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedTitle = editedTitle.trim();
+    if (!trimmedTitle || !onUpdateIncident) return;
+    if (trimmedTitle === incident.title) {
+      setIsEditingTitle(false);
+      return;
+    }
+
+    setSavingTitle(true);
+    try {
+      await onUpdateIncident(incident.id, { title: trimmedTitle });
+      setIsEditingTitle(false);
+    } finally {
+      setSavingTitle(false);
     }
   };
 
@@ -264,9 +309,68 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
           
           {/* Top Title & Subheading */}
           <div>
-            <h2 className="text-xl sm:text-2xl font-black text-slate-900 leading-snug">
-              {incident.title}
-            </h2>
+            {isEditingTitle ? (
+              <form onSubmit={handleSaveTitle} className="space-y-2">
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                  <input
+                    type="text"
+                    value={editedTitle}
+                    onChange={(e) => setEditedTitle(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        handleCancelEditTitle();
+                      }
+                    }}
+                    placeholder="Escribe el título de la novedad..."
+                    maxLength={200}
+                    autoFocus
+                    disabled={savingTitle}
+                    className="flex-1 bg-white border-2 border-red-500 rounded-xl px-3.5 py-2 text-base sm:text-lg font-bold text-slate-900 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-red-200"
+                  />
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="submit"
+                      disabled={savingTitle || !editedTitle.trim()}
+                      className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold shadow-2xs transition-colors"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      <span>{savingTitle ? 'Guardando...' : 'Guardar'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCancelEditTitle}
+                      disabled={savingTitle}
+                      className="inline-flex items-center justify-center gap-1 px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 text-xs font-bold transition-colors"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      <span>Cancelar</span>
+                    </button>
+                  </div>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Presiona <strong>Enter</strong> o haz clic en <strong>Guardar</strong> para actualizar el título en la matriz y en la nube.
+                </p>
+              </form>
+            ) : (
+              <div className="flex items-start justify-between gap-3">
+                <h2 className="text-xl sm:text-2xl font-black text-slate-900 leading-snug">
+                  {incident.title}
+                </h2>
+                {onUpdateIncident && (
+                  <button
+                    type="button"
+                    onClick={handleStartEditTitle}
+                    className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 hover:border-slate-300 text-slate-700 text-xs font-bold transition-colors"
+                    title="Editar título de la novedad manualmente"
+                    aria-label="Editar título"
+                  >
+                    <Pencil className="w-3.5 h-3.5 text-slate-600" />
+                    <span>Editar título</span>
+                  </button>
+                )}
+              </div>
+            )}
             <div className="flex items-center gap-3 text-xs text-slate-600 mt-1.5 flex-wrap">
               <span className="flex items-center gap-1">
                 <Calendar className="w-3.5 h-3.5 text-slate-600" />

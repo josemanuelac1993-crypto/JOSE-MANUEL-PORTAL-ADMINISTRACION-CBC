@@ -727,10 +727,18 @@ app.post('/api/incidents', requireConsoleAuth, (req, res) => {
   res.status(201).json({ success: true, incident: created });
 });
 
-// 3. Update an existing incident (status change, follow up, legio ticket)
+// 3. Update an existing incident (status change, title edit, follow up, legio ticket)
 app.put('/api/incidents/:id', requireConsoleAuth, (req, res) => {
   const { id } = req.params;
-  const updates = req.body;
+  const updates = { ...(req.body || {}) };
+  if (typeof updates.title === 'string') {
+    const trimmedTitle = updates.title.trim();
+    if (!trimmedTitle) {
+      return res.status(400).json({ success: false, error: 'El título de la novedad no puede estar vacío.' });
+    }
+    updates.title = trimmedTitle;
+  }
+
   const incidents = getIncidents();
   const index = incidents.findIndex((inc: any) => inc.id === id);
 
