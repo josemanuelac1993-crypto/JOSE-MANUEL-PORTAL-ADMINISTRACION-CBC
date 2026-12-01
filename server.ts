@@ -1,14 +1,12 @@
 import express from 'express';
-import { GoogleGenAI } from '@google/genai';
+import http from 'http';
+import crypto from 'crypto';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
 import { exec } from 'child_process';
 import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
-import mammoth from 'mammoth';
-import * as XLSX from 'xlsx';
-import ExcelJS from 'exceljs';
 import { initializeApp as initFirebaseServer, getApps as getServerApps, getApp as getServerApp } from 'firebase/app';
 import { 
   getFirestore as getFirestoreServer, 
@@ -21,11 +19,16 @@ import {
 } from 'firebase/firestore';
 
 const require = createRequire(import.meta.url);
-let pdfParse: any;
-try {
-  pdfParse = require('pdf-parse');
-} catch (e) {
-  console.warn('pdf-parse could not be loaded:', e);
+let pdfParseCached: any = null;
+function getPdfParse() {
+  if (!pdfParseCached) {
+    try {
+      pdfParseCached = require('pdf-parse');
+    } catch (e) {
+      console.warn('pdf-parse could not be loaded:', e);
+    }
+  }
+  return pdfParseCached;
 }
 
 dotenv.config();
@@ -40,15 +43,88 @@ const PORT = 3000;
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
-// Initialize Gemini Client
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
+// Console Access Password Verification & Signed Session Token (server-side only)
+const CONSOLE_PASSCODE_SALT = 'a0693a618e401b642dbc9b9bce48eadb';
+const CONSOLE_PASSCODE_HASH = 'eb16cf17b9a4f3e06d3f0427e7d088568803f7bc676f651807d130a7ffcbd0a0c295fe51c5ca965f0bdc24e24b5825b2221ffcc3bc5b798a95dbe28047dda15d';
+const CONSOLE_SESSION_SECRET = process.env.CONSOLE_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const CONSOLE_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
+
+function verifyConsolePassword(candidate: string): boolean {
+  if (typeof candidate !== 'string' || !candidate) return false;
+  const envPass = (process.env.CONSOLE_ACCESS_PASSWORD || '').trim();
+  if (envPass.length > 0) {
+    const a = crypto.createHash('sha256').update(candidate).digest();
+    const b = crypto.createHash('sha256').update(envPass).digest();
+    return crypto.timingSafeEqual(a, b);
+  }
+  const derived = crypto.scryptSync(candidate, CONSOLE_PASSCODE_SALT, 64);
+  const expected = Buffer.from(CONSOLE_PASSCODE_HASH, 'hex');
+  return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
+}
+
+function createConsoleToken(): string {
+  const payload = Buffer.from(JSON.stringify({
+    role: 'console-operator',
+    iat: Date.now(),
+    exp: Date.now() + CONSOLE_TOKEN_TTL_MS,
+  })).toString('base64url');
+  const sig = crypto.createHmac('sha256', CONSOLE_SESSION_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyConsoleToken(token: string): boolean {
+  try {
+    if (!token || typeof token !== 'string') return false;
+    const parts = token.split('.');
+    if (parts.length !== 2) return false;
+    const [payload, sig] = parts;
+    const expectedSig = crypto.createHmac('sha256', CONSOLE_SESSION_SECRET).update(payload).digest('base64url');
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expectedSig);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8'));
+    return typeof parsed?.exp === 'number' && parsed.exp > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function extractBearerToken(req: express.Request): string {
+  const authHeader = req.headers.authorization || '';
+  return authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+}
+
+function isConsoleAuthorized(req: express.Request): boolean {
+  return verifyConsoleToken(extractBearerToken(req));
+}
+
+function requireConsoleAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+  if (!isConsoleAuthorized(req)) {
+    return res.status(401).json({
+      success: false,
+      code: 'CONSOLE_AUTH_REQUIRED',
+      error: 'Autorización requerida. Ingresa la contraseña de consola para realizar esta operación.',
+    });
+  }
+  next();
+}
+
+// Lazy-initialize Gemini Client on demand
+let aiClient: any = null;
+async function getAiClient(): Promise<any> {
+  if (!aiClient) {
+    const { GoogleGenAI } = await import('@google/genai');
+    aiClient = new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return aiClient;
+}
 
 // Data persistence with automatic redundancy backup
 const DATA_DIR = path.join(__dirname, 'data');
@@ -186,6 +262,11 @@ function getNextIncidentNumber(list: any[]): number {
 // Helper to load incidents from Google Cloud Firestore
 async function syncFromFirestore(): Promise<any[]> {
   if (!serverDb) return [];
+  // Skip redundant full-collection Firestore reads on startup if local records are already present
+  const existingLocal = getIncidents();
+  if (existingLocal.length > 0) {
+    return existingLocal;
+  }
   try {
     const snap = await getDocsServer(collectionServer(serverDb, INCIDENTS_COLLECTION));
     const listMap = new Map<string, any>();
@@ -200,20 +281,23 @@ async function syncFromFirestore(): Promise<any[]> {
     if (list.length > 0) {
       list.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
       try {
-        fs.writeFileSync(DATA_FILE, JSON.stringify(list, null, 2), 'utf-8');
-        fs.writeFileSync(BACKUP_FILE, JSON.stringify(list, null, 2), 'utf-8');
+        const serialized = JSON.stringify(list, null, 2);
+        await fs.promises.writeFile(DATA_FILE, serialized, 'utf-8');
+        await fs.promises.writeFile(BACKUP_FILE, serialized, 'utf-8');
       } catch {}
       console.log(`[Backend] Sincronizadas ${list.length} novedades desde Google Cloud Firestore.`);
       return list;
     }
-  } catch (err) {
-    console.warn('[Backend] Info al leer desde Firestore:', err);
+  } catch (err: any) {
+    const msg = String(err?.message || err || '');
+    if (msg.includes('Quota') || err?.code === 'resource-exhausted') {
+      console.info('[Backend] Cuota diaria de lecturas de Firestore alcanzada; operando con respaldo local.');
+    } else {
+      console.info('[Backend] Sincronización inicial desde Firestore omitida:', msg);
+    }
   }
   return [];
 }
-
-// Run initial sync on boot
-syncFromFirestore().catch(() => {});
 
 function getIncidents(): any[] {
   // 1. Primary storage file
@@ -318,8 +402,32 @@ function persistBase64Image(dataUrl: string, prefix: string): string {
 
 // REST API Endpoints
 
+// Console Authorization verification endpoint
+app.post('/api/auth/verify-console-password', (req, res) => {
+  const { password } = req.body || {};
+  if (!verifyConsolePassword(password)) {
+    return res.status(401).json({
+      success: false,
+      error: 'Contraseña incorrecta. Verifica la clave operativa de consola.',
+    });
+  }
+  const token = createConsoleToken();
+  res.json({
+    success: true,
+    token,
+    expiresInMs: CONSOLE_TOKEN_TTL_MS,
+  });
+});
+
+app.get('/api/auth/console-status', (req, res) => {
+  res.json({
+    success: true,
+    authenticated: isConsoleAuthorized(req),
+  });
+});
+
 // Upload single base64 image and return persistent static URL
-app.post('/api/uploads/base64', (req, res) => {
+app.post('/api/uploads/base64', requireConsoleAuth, (req, res) => {
   try {
     const { dataUrl, prefix = 'upload' } = req.body;
     if (!dataUrl) {
@@ -335,7 +443,9 @@ app.post('/api/uploads/base64', (req, res) => {
 // Download official Excel batch template (.xlsx) with native data validation dropdowns
 app.get('/api/template/excel', async (req, res) => {
   try {
-    const wb = new ExcelJS.Workbook();
+    const ExcelJSModule = await import('exceljs');
+    const ExcelJSCtor = (ExcelJSModule as any).default || ExcelJSModule;
+    const wb = new ExcelJSCtor.Workbook();
     wb.creator = 'Tesalia CBC - Consola Liderman';
     wb.created = new Date();
 
@@ -560,7 +670,7 @@ app.get('/api/incidents', async (req, res) => {
 });
 
 // 2. Create single incident (from Console Operator manual form)
-app.post('/api/incidents', (req, res) => {
+app.post('/api/incidents', requireConsoleAuth, (req, res) => {
   const newIncident = req.body;
   if (!newIncident.title || !newIncident.branch || !newIncident.mainSection) {
     return res.status(400).json({ success: false, error: 'Faltan campos obligatorios: título, sucursal o sección principal.' });
@@ -618,7 +728,7 @@ app.post('/api/incidents', (req, res) => {
 });
 
 // 3. Update an existing incident (status change, follow up, legio ticket)
-app.put('/api/incidents/:id', (req, res) => {
+app.put('/api/incidents/:id', requireConsoleAuth, (req, res) => {
   const { id } = req.params;
   const updates = req.body;
   const incidents = getIncidents();
@@ -635,7 +745,7 @@ app.put('/api/incidents/:id', (req, res) => {
 });
 
 // 4. Delete an incident
-app.delete('/api/incidents/:id', (req, res) => {
+app.delete('/api/incidents/:id', requireConsoleAuth, (req, res) => {
   const { id } = req.params;
   let incidents = getIncidents();
   const filtered = incidents.filter((inc: any) => inc.id !== id);
@@ -647,7 +757,7 @@ app.delete('/api/incidents/:id', (req, res) => {
 });
 
 // Clear all incidents (start from scratch)
-app.post('/api/incidents/clear', async (req, res) => {
+app.post('/api/incidents/clear', requireConsoleAuth, async (req, res) => {
   saveIncidents([]);
   if (serverDb) {
     try {
@@ -664,7 +774,7 @@ app.post('/api/incidents/clear', async (req, res) => {
 });
 
 // Append evidence photo to an existing incident
-app.post('/api/incidents/:id/evidence', (req, res) => {
+app.post('/api/incidents/:id/evidence', requireConsoleAuth, (req, res) => {
   try {
     const { id } = req.params;
     let { imageUrl } = req.body;
@@ -695,7 +805,7 @@ app.post('/api/incidents/:id/evidence', (req, res) => {
 });
 
 // 5. Batch import (Excel batch ingestion & AI ingestion with automatic pre-update safety backup)
-app.post('/api/incidents/batch', (req, res) => {
+app.post('/api/incidents/batch', requireConsoleAuth, (req, res) => {
   try {
     const { items, keepExisting = true } = req.body;
     if (!Array.isArray(items) || items.length === 0) {
@@ -796,7 +906,7 @@ app.post('/api/incidents/batch', (req, res) => {
 });
 
 // Restore full incidents state from a backup or external synchronization
-app.post('/api/incidents/restore', (req, res) => {
+app.post('/api/incidents/restore', requireConsoleAuth, (req, res) => {
   try {
     const { incidents } = req.body;
     if (!Array.isArray(incidents)) {
@@ -830,7 +940,7 @@ app.get('/api/documents', (req, res) => {
 });
 
 // 2. Subir documento a una carpeta
-app.post('/api/documents/upload', (req, res) => {
+app.post('/api/documents/upload', requireConsoleAuth, (req, res) => {
   try {
     const { 
       fileName, 
@@ -904,7 +1014,7 @@ app.post('/api/documents/upload', (req, res) => {
 });
 
 // Guardar archivo Excel en la carpeta local de almacenamiento (almacenamiento_local/excels_cargados)
-app.post('/api/local-storage/save-excel', (req, res) => {
+app.post('/api/local-storage/save-excel', requireConsoleAuth, (req, res) => {
   try {
     const { fileName, fileData } = req.body;
     if (!fileName || !fileData) {
@@ -1007,7 +1117,7 @@ app.get('/api/documents/:id/view', (req, res) => {
 });
 
 // 5. Eliminar documento
-app.delete('/api/documents/:id', (req, res) => {
+app.delete('/api/documents/:id', requireConsoleAuth, (req, res) => {
   const { id } = req.params;
   const docs = getDocuments();
   const docIndex = docs.findIndex((d: any) => d.id === id);
@@ -1032,7 +1142,7 @@ app.delete('/api/documents/:id', (req, res) => {
 });
 
 // 6. Crear nueva carpeta personalizada
-app.post('/api/folders', (req, res) => {
+app.post('/api/folders', requireConsoleAuth, (req, res) => {
   const { name, color, description, icon } = req.body;
   if (!name) {
     return res.status(400).json({ success: false, error: 'Nombre de carpeta requerido' });
@@ -1056,7 +1166,7 @@ app.post('/api/folders', (req, res) => {
 });
 
 // 7. Eliminar carpeta personalizada
-app.delete('/api/folders/:id', (req, res) => {
+app.delete('/api/folders/:id', requireConsoleAuth, (req, res) => {
   const { id } = req.params;
   let folders = getFolders();
   const target = folders.find((f: any) => f.id === id);
@@ -1080,7 +1190,9 @@ async function extractTextFromFileBuffer(buffer: Buffer, fileName: string, mimeT
   // 1. Word Documents (.docx, .doc)
   if (ext === '.docx' || ext === '.doc') {
     try {
-      const res = await mammoth.extractRawText({ buffer });
+      const mammothModule = await import('mammoth');
+      const mammothLib = (mammothModule as any).default || mammothModule;
+      const res = await mammothLib.extractRawText({ buffer });
       if (res && res.value && res.value.trim().length > 0) {
         return res.value.trim();
       }
@@ -1092,6 +1204,7 @@ async function extractTextFromFileBuffer(buffer: Buffer, fileName: string, mimeT
   // 2. Excel Spreadsheets (.xlsx, .xls, .csv)
   if (ext === '.xlsx' || ext === '.xls' || ext === '.csv' || mimeType?.includes('spreadsheet') || mimeType?.includes('excel')) {
     try {
+      const XLSX = await import('xlsx');
       const workbook = XLSX.read(buffer, { type: 'buffer' });
       const chunks: string[] = [];
       for (const sheetName of workbook.SheetNames) {
@@ -1116,9 +1229,12 @@ async function extractTextFromFileBuffer(buffer: Buffer, fileName: string, mimeT
   // 3. PDF Documents (.pdf)
   if (ext === '.pdf' || mimeType === 'application/pdf') {
     try {
-      const pdfData = await pdfParse(buffer);
-      if (pdfData && pdfData.text && pdfData.text.trim().length > 0) {
-        return pdfData.text.trim();
+      const pdfParse = getPdfParse();
+      if (pdfParse) {
+        const pdfData = await pdfParse(buffer);
+        if (pdfData && pdfData.text && pdfData.text.trim().length > 0) {
+          return pdfData.text.trim();
+        }
       }
     } catch (err) {
       console.warn('pdfParse extraction warning:', err);
@@ -1137,7 +1253,7 @@ async function extractTextFromFileBuffer(buffer: Buffer, fileName: string, mimeT
 }
 
 // 8. Analizar un documento ya guardado en el Repositorio Digital
-app.post('/api/documents/:id/analyze', async (req, res) => {
+app.post('/api/documents/:id/analyze', requireConsoleAuth, async (req, res) => {
   try {
     const { id } = req.params;
     const docs = getDocuments();
@@ -1160,9 +1276,12 @@ app.post('/api/documents/:id/analyze', async (req, res) => {
     }
 
     // Call analyze-document endpoint logic directly
+    const internalHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+    const bearer = extractBearerToken(req);
+    if (bearer) internalHeaders['Authorization'] = `Bearer ${bearer}`;
     const internalRes = await fetch(`http://127.0.0.1:${PORT}/api/ai/analyze-document`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: internalHeaders,
       body: JSON.stringify({
         fileName: doc.name,
         fileMimeType: doc.mimeType,
@@ -1209,7 +1328,7 @@ app.post('/api/documents/:id/analyze', async (req, res) => {
 });
 
 // 9. Asignar/Vincular un archivo del repositorio a una Novedad Operativa (manual o aprobada de IA)
-app.post('/api/documents/:id/assign-incident', (req, res) => {
+app.post('/api/documents/:id/assign-incident', requireConsoleAuth, (req, res) => {
   try {
     const { id } = req.params;
     const docs = getDocuments();
@@ -1405,12 +1524,10 @@ Responde con tono profesional de Liderman ("Seguridad y Confianza"). Si ejecutas
         parts: [{ text: `${systemPrompt}\n\nSolicitud del usuario:\n${message}` }]
       });
 
+      const ai = await getAiClient();
       const response = await ai.models.generateContent({
-        model: 'gemini-3.8-flash',
+        model: 'gemini-4-hydrogen',
         contents: chatContents,
-        config: {
-          temperature: 0.2,
-        }
       });
 
       replyText = response?.text || '';
@@ -1454,7 +1571,15 @@ Responde con tono profesional de Liderman ("Seguridad y Confianza"). Si ejecutas
       try {
         const parsed = JSON.parse(actionMatch[1]);
         if (Array.isArray(parsed.actions)) {
+          const canMutate = isConsoleAuthorized(req);
           for (const act of parsed.actions) {
+            if (act.type !== 'NAVIGATE_UI' && !canMutate) {
+              executedActions.push({
+                type: 'AUTH_REQUIRED',
+                summary: '🔒 Se requiere contraseña de consola para crear, modificar o eliminar registros.'
+              });
+              continue;
+            }
             if (act.type === 'CREATE_INCIDENT' && act.payload) {
               const p = act.payload;
               const newId = `NOV-${Date.now().toString().slice(-6)}`;
@@ -1885,8 +2010,230 @@ function getFallbackChatResponse(query: string, incCount: number, docCount: numb
   return `Buen día. Soy el **Asistente Operativo Liderman** para el proyecto **Tesalia CBC** administrado por **José Manuel Arguello Coloma**.\n\nActualmente tienes **${incCount} novedades** en la Matriz y **${docCount} archivos** en el Repositorio Digital.\n\n¿En qué te puedo orientar hoy? Puedes preguntarme sobre:\n- Clasificación de una novedad específica (Seguridad Física vs SSOMA).\n- Guía para asignar un documento a la matriz si falló el análisis automático.\n- Protocolos en sucursales o estado de los indicadores.`;
 }
 
-// 6. AI Document Analysis Endpoint with Gemini 3.8 Flash & Senior Security Expert Criteria
-app.post('/api/ai/analyze-document', async (req, res) => {
+// Clippy Expert Security & SSOMA Analytical Engine (using gemini-4-hydrogen)
+app.post('/api/ai/clippy-analyze', async (req, res) => {
+  try {
+    const {
+      question = '',
+      focusMode = 'GENERAL',
+      branchFilter = 'TODAS',
+      monthFilter = 'TODOS',
+      incidentsSnapshot = [],
+      documentsSnapshot = [],
+      history = []
+    } = req.body || {};
+
+    const baseIncidents = Array.isArray(incidentsSnapshot) && incidentsSnapshot.length > 0
+      ? incidentsSnapshot
+      : getIncidents();
+    const baseDocs = Array.isArray(documentsSnapshot) && documentsSnapshot.length > 0
+      ? documentsSnapshot
+      : getDocuments();
+
+    // Filter dataset by active UI filters if specified
+    const scopedIncidents = baseIncidents.filter((inc: any) => {
+      if (branchFilter && branchFilter !== 'TODAS' && inc.branch !== branchFilter) return false;
+      if (monthFilter && monthFilter !== 'TODOS' && inc.month !== monthFilter) return false;
+      return true;
+    });
+
+    // Compute exact deterministic metrics across the scoped dataset
+    const totalCount = scopedIncidents.length;
+    const securityCount = scopedIncidents.filter((i: any) => i.mainSection === 'SEGURIDAD_FISICA').length;
+    const ssomaCount = scopedIncidents.filter((i: any) => i.mainSection === 'SSOMA').length;
+    const openCount = scopedIncidents.filter((i: any) => i.status === 'ABIERTO' || i.status === 'EN_GESTION').length;
+    const legioCount = scopedIncidents.filter((i: any) => i.status === 'REPORTADO_LEGIO' || i.reportedToLegio).length;
+    const resolvedCount = scopedIncidents.filter((i: any) => i.status === 'RESUELTO').length;
+    const criticalOrHighCount = scopedIncidents.filter((i: any) => i.severity === 'CRÍTICA' || i.severity === 'ALTA').length;
+
+    const itemMap = new Map<string, { count: number; mainSection: string; open: number; branches: Set<string> }>();
+    const branchMap = new Map<string, { total: number; open: number; high: number; items: Map<string, number> }>();
+    const subSectionMap = new Map<string, number>();
+
+    for (const inc of scopedIncidents) {
+      const itemName = inc.item || 'SIN ÍTEM';
+      const entry = itemMap.get(itemName) || { count: 0, mainSection: inc.mainSection || 'SEGURIDAD_FISICA', open: 0, branches: new Set<string>() };
+      entry.count += 1;
+      if (inc.status !== 'RESUELTO') entry.open += 1;
+      if (inc.branch) entry.branches.add(inc.branch);
+      itemMap.set(itemName, entry);
+
+      const br = inc.branch || 'Sin Sucursal';
+      const brEntry = branchMap.get(br) || { total: 0, open: 0, high: 0, items: new Map<string, number>() };
+      brEntry.total += 1;
+      if (inc.status !== 'RESUELTO') brEntry.open += 1;
+      if (inc.severity === 'ALTA' || inc.severity === 'CRÍTICA') brEntry.high += 1;
+      brEntry.items.set(itemName, (brEntry.items.get(itemName) || 0) + 1);
+      branchMap.set(br, brEntry);
+
+      const sub = inc.subSection || 'OTROS';
+      subSectionMap.set(sub, (subSectionMap.get(sub) || 0) + 1);
+    }
+
+    const topItems = Array.from(itemMap.entries())
+      .map(([item, d]) => ({
+        item,
+        count: d.count,
+        open: d.open,
+        mainSection: d.mainSection,
+        percentage: totalCount > 0 ? Math.round((d.count / totalCount) * 100) : 0,
+        branches: Array.from(d.branches),
+      }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 12);
+
+    const topBranches = Array.from(branchMap.entries())
+      .map(([branch, d]) => ({
+        branch,
+        total: d.total,
+        open: d.open,
+        high: d.high,
+        topItems: Array.from(d.items.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 3)
+          .map(([k, v]) => `${k} (${v})`),
+      }))
+      .sort((a, b) => b.total - a.total);
+
+    // Compact evidence lines (no base64 images) prioritizing open, high/critical, and diverse records
+    const sortedForEvidence = [...scopedIncidents].sort((a: any, b: any) => {
+      const score = (x: any) =>
+        (x.status === 'ABIERTO' ? 4 : x.status === 'EN_GESTION' ? 3 : x.status === 'REPORTADO_LEGIO' ? 2 : 0) +
+        (x.severity === 'CRÍTICA' ? 4 : x.severity === 'ALTA' ? 2 : 0);
+      return score(b) - score(a);
+    });
+
+    const incidentEvidenceLines = sortedForEvidence.slice(0, 60).map((i: any) =>
+      `[${i.id}] ${i.branch} | ${i.month || ''} ${i.year || 2026} | ${i.mainSection}/${i.subSection} | Ítem: ${i.item} | Ubicación: ${i.specificLocation || 'N/E'} | Sev: ${i.severity} | Estado: ${i.status}${i.legioTicketNumber ? ` | Legio:${i.legioTicketNumber}` : ''} | Título: ${i.title} | Detalle: ${(i.description || '').slice(0, 220)} | Acción: ${(i.actionsTaken || '').slice(0, 140)}`
+    ).join('\n');
+
+    const docsLines = baseDocs.slice(0, 25).map((d: any) =>
+      `- ${d.name} (Carpeta: ${d.folderName}, Sucursal: ${d.branch || 'TODAS'}, Estado matriz: ${d.assignedIncidentId || 'Sin vincular'})`
+    ).join('\n');
+
+    const focusPromptMap: Record<string, string> = {
+      INCIDENCES: 'Realiza un ANÁLISIS DETALLADO DE MAYORES INCIDENCIAS: identifica los tipos de novedades más frecuentes, concentraciones por sucursal, tendencias mensuales y cuellos de botella en cierre/resolución.',
+      VULNERABILITIES: 'Realiza una AUDITORÍA DE VULNERABILIDADES CRÍTICAS leyendo todas las descripciones y ubicaciones: detecta brechas físicas (chapas, puertas/ventanas sin seguro, CCTV, iluminación, cercos/alarmas, control de accesos/vehículos) y riesgos SSOMA/Safety/SMA/SSO (extintores, señalización, cables, pisos, estibas, EPP, derrames) con su nivel de riesgo real.',
+      RECOMMENDATIONS: 'Genera un PLAN DE RECOMENDACIONES DE EXPERTO EN SEGURIDAD FÍSICA, PATRIMONIAL E INDUSTRIAL (SSOMA): acciones inmediatas (0-48h), medidas correctivas/ingeniería (7-15 días), controles administrativos/briefings y seguimiento de tickets LEGIO y CCTV.',
+      BRANCHES: 'Realiza un DIAGNÓSTICO COMPARATIVO POR SUCURSAL (Ag. Gye Norte, Ag. Gye Sur, Tesalia Planta Gye, Planta Milagro, Ag. Manta, Planta Machala), señalando las plantas/agencias más expuestas y qué vulnerabilidad específica atender primero en cada una.',
+      GENERAL: 'Analiza integralmente la información disponible respondiendo con precisión al requerimiento del administrador.'
+    };
+
+    const selectedDirective = focusPromptMap[focusMode] || focusPromptMap.GENERAL;
+
+    const systemInstruction = `Eres CLIPPY LIDERMAN, Consultor Senior y Auditor Jefe en Seguridad Física, Seguridad Patrimonial y Seguridad Industrial / SSOMA (Safety, Salud Ocupacional y Medio Ambiente) asignado al proyecto nacional "Tesalia CBC" administrado por José Manuel Arguello Coloma.
+
+REGLAS DE ANÁLISIS EXPERTO:
+1. Basa TODAS tus cifras, sucursales, ítems, ubicaciones y evidencias estrictamente en los datos reales suministrados en el contexto. No inventes incidentes ni sucursales.
+2. Cuando detectes vulnerabilidades, cita los IDs reales (ej. NOV-2026-XXX), la sucursal y la ubicación específica afectada.
+3. Combina rigor técnico de Seguridad Física/Patrimonial (anillos de protección, control de accesos, CCTV, iluminación perimetral, cerraduras, gestión LEGIO) y SSOMA (jerarquía de controles, EPP, prevención contra incendios, señalética, ergonomía, riesgos eléctricos y ambientales).
+4. Estructura tu respuesta de forma ejecutiva, clara y accionable usando negritas (**...**) y viñetas (•). Mantén la respuesta concisa pero sustanciosa (entre 250 y 550 palabras).
+5. Si el alcance actual está filtrado por sucursal o mes, indícalo claramente al inicio.`;
+
+    const dataContext = `ALCANCE ANALIZADO: Sucursal=${branchFilter} | Mes=${monthFilter}
+MÉTRICAS REALES DEL ALCANCE:
+- Total novedades: ${totalCount} (Seguridad Física: ${securityCount}, SSOMA: ${ssomaCount})
+- Estado: Abiertos/En Gestión=${openCount} | Reportados a LEGIO=${legioCount} | Resueltos=${resolvedCount}
+- Severidad Alta/Crítica: ${criticalOrHighCount}
+- Subsecciones: ${Array.from(subSectionMap.entries()).map(([k, v]) => `${k}: ${v}`).join(', ') || 'Ninguna'}
+
+RANKING DE MAYORES INCIDENCIAS:
+${topItems.map((t, idx) => `${idx + 1}. ${t.item} -> ${t.count} casos (${t.percentage}%), ${t.open} sin resolver | Sucursales: ${t.branches.join(', ')}`).join('\n') || 'Sin registros en este alcance.'}
+
+DESGLOSE POR SUCURSAL:
+${topBranches.map(b => `- ${b.branch}: ${b.total} total | ${b.open} pendientes | ${b.high} Alta/Crítica | Top: ${b.topItems.join(', ')}`).join('\n') || 'Sin datos por sucursal.'}
+
+DETALLE DE NOVEDADES REALES (priorizando abiertas y críticas):
+${incidentEvidenceLines || 'No hay novedades en el filtro seleccionado.'}
+
+REPOSITORIO DOCUMENTAL (${baseDocs.length} archivos):
+${docsLines || 'Sin archivos cargados en repositorio.'}`;
+
+    const chatHistory = Array.isArray(history)
+      ? history.slice(-4).map((h: any) => ({
+          role: h.sender === 'user' ? 'user' : 'model',
+          parts: [{ text: String(h.text || '').slice(0, 1200) }]
+        }))
+      : [];
+
+    const userPrompt = `${dataContext}\n\nDIRECTIVA DE ANÁLISIS: ${selectedDirective}\n${question ? `PREGUNTA ESPECÍFICA DEL USUARIO: ${question}` : ''}`;
+
+    const ai = await getAiClient();
+    const clippyModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+    let response: any = null;
+    let lastError: any = null;
+
+    for (const modelName of clippyModels) {
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          response = await ai.models.generateContent({
+            model: modelName,
+            contents: [
+              ...chatHistory,
+              { role: 'user', parts: [{ text: userPrompt }] }
+            ],
+            config: {
+              systemInstruction,
+            },
+          });
+          if (response?.text) break;
+        } catch (err: any) {
+          lastError = err;
+          const errMsg = String(err?.message || '');
+          const isAuthError = err?.status === 400 || err?.status === 403 || errMsg.includes('API_KEY_INVALID') || errMsg.includes('PERMISSION_DENIED');
+          if (isAuthError) {
+            throw err;
+          }
+          await new Promise((r) => setTimeout(r, 700 * attempt));
+        }
+      }
+      if (response?.text) break;
+    }
+
+    if (!response && lastError) {
+      throw lastError;
+    }
+
+    const analysisText = (response?.text || '').trim();
+    if (!analysisText) {
+      return res.status(502).json({
+        success: false,
+        error: 'El modelo de IA devolvió una respuesta vacía. Intenta nuevamente.',
+      });
+    }
+
+    res.json({
+      success: true,
+      analysis: analysisText,
+      stats: {
+        totalCount,
+        securityCount,
+        ssomaCount,
+        openCount,
+        legioCount,
+        resolvedCount,
+        criticalOrHighCount,
+        topItems: topItems.slice(0, 5),
+        topBranches: topBranches.slice(0, 6),
+      },
+    });
+  } catch (error: any) {
+    console.error('[Clippy Analysis Error]:', error);
+    const status = error?.status === 403 || error?.status === 400 ? error.status : 500;
+    const rawMsg = error?.message || 'Error al generar el análisis con Gemini.';
+    const friendlyMsg =
+      rawMsg.includes('API key') || rawMsg.includes('API_KEY_INVALID') || status === 403
+        ? 'No se encontró o no es válida la clave GEMINI_API_KEY en Settings > Secrets del servidor.'
+        : rawMsg;
+    res.status(status).json({
+      success: false,
+      error: friendlyMsg,
+    });
+  }
+});
+
+// 6. AI Document Analysis Endpoint with Gemini & Senior Security Expert Criteria
+app.post('/api/ai/analyze-document', requireConsoleAuth, async (req, res) => {
   try {
     const { fileData, fileName, fileMimeType, fileText } = req.body;
 
@@ -2095,12 +2442,10 @@ RESPONDE EXCLUSIVAMENTE CON UN OBJETO JSON VÁLIDO CON ESTA ESTRUCTURA:
       });
     }
 
-    // Resilient generation with retry across multiple allowed models
+    // Resilient generation with retry across allowed Gemini models
     const modelsToTry = [
-      'gemini-3.8-flash',
-      'gemini-3.1-flash-lite',
-      'gemini-flash-latest',
-      'gemini-3.1-pro-preview'
+      'gemini-4-hydrogen',
+      'gemini-3.1-flash-lite'
     ];
 
     let responseText = '';
@@ -2110,12 +2455,12 @@ RESPONDE EXCLUSIVAMENTE CON UN OBJETO JSON VÁLIDO CON ESTA ESTRUCTURA:
       for (let attempt = 1; attempt <= 2; attempt++) {
         try {
           console.log(`[AI Analysis] Intentando con modelo: ${modelCandidate} (intento ${attempt})...`);
+          const ai = await getAiClient();
           const response = await ai.models.generateContent({
             model: modelCandidate,
             contents: contents[0].parts,
             config: {
               responseMimeType: 'application/json',
-              temperature: 0.2,
             },
           });
           if (response && response.text) {
@@ -2333,13 +2678,31 @@ function parseDocumentWithRuleEngine(rawText: string, fileName: string) {
 
 // Setup Vite middleware in dev or static files in prod
 async function startServer() {
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+    let viteInstance: any = null;
+    const viteReady = import('vite').then(({ createServer: createViteServer }) =>
+      createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: false,
+        },
+        appType: 'spa',
+      })
+    ).then((vite) => {
+      viteInstance = vite;
+      return vite;
     });
-    app.use(vite.middlewares);
+
+    app.use(async (req, res, next) => {
+      try {
+        const vite = viteInstance || (await viteReady);
+        vite.middlewares(req, res, next);
+      } catch (err) {
+        next(err);
+      }
+    });
   } else {
     const distPath = path.join(__dirname, 'dist');
     app.use(express.static(distPath));
@@ -2348,8 +2711,16 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.on('error', (err) => {
+    console.error('[Backend] Server listen error:', err);
+  });
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on http://0.0.0.0:${PORT}`);
+    // Defer Firestore sync so port 3000 becomes ready immediately on startup
+    setTimeout(() => {
+      syncFromFirestore().catch(() => {});
+    }, 3000);
   });
 }
 

@@ -1,6 +1,7 @@
 // Vercel Serverless Function — wraps the Express app
 // Local-only features (exec, almacenamiento_local) are safely skipped on Vercel
 import express from 'express';
+import crypto from 'crypto';
 import { GoogleGenAI } from '@google/genai';
 import dotenv from 'dotenv';
 import path from 'path';
@@ -84,17 +85,95 @@ function writeJsonFile(filePath: string, data: any) {
   }
 }
 
+// ── Console Auth ──────────────────────────────────────────────────────────
+
+const CONSOLE_PASSCODE_SALT = 'a0693a618e401b642dbc9b9bce48eadb';
+const CONSOLE_PASSCODE_HASH = 'eb16cf17b9a4f3e06d3f0427e7d088568803f7bc676f651807d130a7ffcbd0a0c295fe51c5ca965f0bdc24e24b5825b2221ffcc3bc5b798a95dbe28047dda15d';
+const CONSOLE_SESSION_SECRET = process.env.CONSOLE_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const CONSOLE_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
+
+function verifyConsolePassword(candidate: string): boolean {
+  if (typeof candidate !== 'string' || !candidate) return false;
+  const envPass = (process.env.CONSOLE_ACCESS_PASSWORD || '').trim();
+  if (envPass.length > 0) {
+    const a = crypto.createHash('sha256').update(candidate).digest();
+    const b = crypto.createHash('sha256').update(envPass).digest();
+    return crypto.timingSafeEqual(a, b);
+  }
+  const derived = crypto.scryptSync(candidate, CONSOLE_PASSCODE_SALT, 64);
+  const expected = Buffer.from(CONSOLE_PASSCODE_HASH, 'hex');
+  return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
+}
+
+function createConsoleToken(): string {
+  const payload = Buffer.from(JSON.stringify({
+    role: 'console-operator',
+    iat: Date.now(),
+    exp: Date.now() + CONSOLE_TOKEN_TTL_MS,
+  })).toString('base64url');
+  const sig = crypto.createHmac('sha256', CONSOLE_SESSION_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyConsoleToken(token: string): boolean {
+  try {
+    if (!token || typeof token !== 'string') return false;
+    const parts = token.split('.');
+    if (parts.length !== 2) return false;
+    const [payload, sig] = parts;
+    const expectedSig = crypto.createHmac('sha256', CONSOLE_SESSION_SECRET).update(payload).digest('base64url');
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expectedSig);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8'));
+    return typeof parsed?.exp === 'number' && parsed.exp > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function requireConsoleAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!verifyConsoleToken(token)) {
+    return res.status(401).json({
+      success: false,
+      code: 'CONSOLE_AUTH_REQUIRED',
+      error: 'Autorización requerida. Ingresa la contraseña de consola para realizar esta operación.',
+    });
+  }
+  next();
+}
+
 // ── Gemini ────────────────────────────────────────────────────────────────
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || '' });
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY || '',
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
 
 // ── API Routes ────────────────────────────────────────────────────────────
+
+app.post('/api/auth/verify-console-password', (req, res) => {
+  const { password } = req.body || {};
+  if (!verifyConsolePassword(password)) {
+    return res.status(401).json({
+      success: false,
+      error: 'Contraseña incorrecta. Verifica la clave operativa de consola.',
+    });
+  }
+  res.json({ success: true, token: createConsoleToken(), expiresInMs: CONSOLE_TOKEN_TTL_MS });
+});
 
 // Incidents
 app.get('/api/incidents', (_req, res) => {
   res.json(readJsonFile(DATA_FILE, []));
 });
 
-app.post('/api/incidents', (req, res) => {
+app.post('/api/incidents', requireConsoleAuth, (req, res) => {
   const incidents = req.body;
   writeJsonFile(DATA_FILE, incidents);
   res.json({ success: true });
@@ -105,7 +184,7 @@ app.get('/api/documents', (_req, res) => {
   res.json(readJsonFile(DOCUMENTS_FILE, []));
 });
 
-app.post('/api/documents', (req, res) => {
+app.post('/api/documents', requireConsoleAuth, (req, res) => {
   writeJsonFile(DOCUMENTS_FILE, req.body);
   res.json({ success: true });
 });
@@ -115,13 +194,13 @@ app.get('/api/folders', (_req, res) => {
   res.json(readJsonFile(FOLDERS_FILE, { folders: [] }));
 });
 
-app.post('/api/folders', (req, res) => {
+app.post('/api/folders', requireConsoleAuth, (req, res) => {
   writeJsonFile(FOLDERS_FILE, req.body);
   res.json({ success: true });
 });
 
 // File upload (saves to /tmp on Vercel)
-app.post('/api/upload', express.raw({ type: '*/*', limit: '50mb' }), (req, res) => {
+app.post('/api/upload', requireConsoleAuth, express.raw({ type: '*/*', limit: '50mb' }), (req, res) => {
   try {
     const fileName = req.headers['x-file-name'] as string || `upload_${Date.now()}`;
     const uploadDir = IS_VERCEL ? '/tmp/cbc-uploads' : path.join(__dirname, '..', 'data', 'uploads');
@@ -143,7 +222,7 @@ app.get('/api/local-storage/info', (_req, res) => {
   });
 });
 
-app.post('/api/local-storage/save-excel', (req, res) => {
+app.post('/api/local-storage/save-excel', requireConsoleAuth, (req, res) => {
   res.json({ success: true, message: IS_VERCEL ? 'Vercel: archivo procesado en memoria' : 'Guardado localmente' });
 });
 
@@ -162,7 +241,7 @@ app.post('/api/chat', async (req, res) => {
   try {
     const { message, history } = req.body;
     const response = await ai.models.generateContent({
-      model: 'gemini-2.0-flash',
+      model: 'gemini-4-hydrogen',
       contents: [
         ...(history || []),
         { role: 'user', parts: [{ text: message }] },
@@ -175,7 +254,7 @@ app.post('/api/chat', async (req, res) => {
 });
 
 // Parse Excel
-app.post('/api/parse-excel', express.raw({ type: '*/*', limit: '50mb' }), (req, res) => {
+app.post('/api/parse-excel', requireConsoleAuth, express.raw({ type: '*/*', limit: '50mb' }), (req, res) => {
   try {
     const workbook = XLSX.read(req.body as Buffer, { type: 'buffer' });
     const sheet = workbook.Sheets[workbook.SheetNames[0]];
@@ -187,7 +266,7 @@ app.post('/api/parse-excel', express.raw({ type: '*/*', limit: '50mb' }), (req, 
 });
 
 // Parse Word
-app.post('/api/parse-word', express.raw({ type: '*/*', limit: '50mb' }), async (req, res) => {
+app.post('/api/parse-word', requireConsoleAuth, express.raw({ type: '*/*', limit: '50mb' }), async (req, res) => {
   try {
     const result = await mammoth.extractRawText({ buffer: req.body as Buffer });
     res.json({ text: result.value });

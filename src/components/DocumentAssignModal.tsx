@@ -29,6 +29,8 @@ interface DocumentAssignModalProps {
   currentOperator: Operator;
   onClose: () => void;
   onIncidentCreated: (incident: Incident, updatedDoc: StoredDocument) => void;
+  consoleToken?: string | null;
+  onAuthError?: () => void;
 }
 
 // Taxonomy mapping for manual assignment
@@ -117,7 +119,9 @@ export const DocumentAssignModal: React.FC<DocumentAssignModalProps> = ({
   document: doc,
   currentOperator,
   onClose,
-  onIncidentCreated
+  onIncidentCreated,
+  consoleToken,
+  onAuthError
 }) => {
   if (!doc) return null;
 
@@ -173,9 +177,17 @@ export const DocumentAssignModal: React.FC<DocumentAssignModalProps> = ({
     setAnalyzing(true);
     setAiAnalysisResult(null);
     try {
+      const headers: Record<string, string> = {};
+      if (consoleToken) headers.Authorization = `Bearer ${consoleToken}`;
       const res = await fetch(`/api/documents/${doc.id}/analyze`, {
-        method: 'POST'
+        method: 'POST',
+        headers
       });
+      if (res.status === 401) {
+        onAuthError?.();
+        setAiAnalysisResult('Se requiere autorización de consola para analizar archivos.');
+        return;
+      }
       const data = await res.json();
       if (data.success && data.result) {
         const result = data.result;
@@ -221,9 +233,11 @@ export const DocumentAssignModal: React.FC<DocumentAssignModalProps> = ({
 
     setSubmitting(true);
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (consoleToken) headers.Authorization = `Bearer ${consoleToken}`;
       const res = await fetch(`/api/documents/${doc.id}/assign-incident`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           title,
           mainSection,
@@ -241,6 +255,11 @@ export const DocumentAssignModal: React.FC<DocumentAssignModalProps> = ({
           operator: currentOperator
         })
       });
+
+      if (res.status === 401) {
+        onAuthError?.();
+        return;
+      }
 
       const data = await res.json();
       if (data.success && data.incident) {

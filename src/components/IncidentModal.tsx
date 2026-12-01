@@ -28,6 +28,9 @@ interface IncidentModalProps {
   onUpdateStatus?: (id: string, newStatus: IncidentStatus, followUpNote?: string) => void;
   onAddEvidenceImage?: (id: string, imageUrl: string) => void;
   onDeleteIncident?: (id: string) => void;
+  consoleToken?: string | null;
+  onRequireConsoleAuth?: (actionLabel: string, onSuccess: () => void) => void;
+  onAuthError?: () => void;
 }
 
 export const IncidentModal: React.FC<IncidentModalProps> = ({
@@ -35,7 +38,10 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
   onClose,
   onUpdateStatus,
   onAddEvidenceImage,
-  onDeleteIncident
+  onDeleteIncident,
+  consoleToken,
+  onRequireConsoleAuth,
+  onAuthError
 }) => {
   if (!incident) return null;
 
@@ -49,54 +55,79 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
   const images = incident.evidenceImages || [];
   const currentImage = images[selectedImageIndex] || images[0];
 
-  const handleStatusChange = (status: IncidentStatus) => {
-    setSelectedStatus(status);
-    if (onUpdateStatus) {
-      onUpdateStatus(incident.id, status);
+  const runWithAuth = (actionLabel: string, action: () => void) => {
+    if (consoleToken || !onRequireConsoleAuth) {
+      action();
+    } else {
+      onRequireConsoleAuth(actionLabel, action);
     }
+  };
+
+  const handleStatusChange = (status: IncidentStatus) => {
+    runWithAuth('actualizar el estado de la novedad', () => {
+      setSelectedStatus(status);
+      if (onUpdateStatus) {
+        onUpdateStatus(incident.id, status);
+      }
+    });
   };
 
   const handleAddNote = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newNote.trim() || !onUpdateStatus) return;
-    onUpdateStatus(incident.id, selectedStatus, newNote.trim());
-    setNewNote('');
+    const noteToSave = newNote.trim();
+    runWithAuth('agregar una nota de seguimiento', () => {
+      onUpdateStatus(incident.id, selectedStatus, noteToSave);
+      setNewNote('');
+    });
   };
 
   const handleAttachImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    setUploadingImage(true);
-    try {
-      // Compress and optimize image on client side before upload
-      const optimizedDataUrl = await compressImageFile(file);
-      
-      if (onAddEvidenceImage) {
-        await onAddEvidenceImage(incident.id, optimizedDataUrl);
-      } else {
-        // Direct API call fallback
-        const res = await fetch(`/api/incidents/${incident.id}/evidence`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ imageUrl: optimizedDataUrl })
-        });
-        const data = await res.json();
-        if (data.success && data.incident) {
-          incident.evidenceImages = data.incident.evidenceImages;
+    const uploadPhoto = async () => {
+      setUploadingImage(true);
+      try {
+        // Compress and optimize image on client side before upload
+        const optimizedDataUrl = await compressImageFile(file);
+        
+        if (onAddEvidenceImage) {
+          await onAddEvidenceImage(incident.id, optimizedDataUrl);
+        } else {
+          // Direct API call fallback
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+          if (consoleToken) headers.Authorization = `Bearer ${consoleToken}`;
+          const res = await fetch(`/api/incidents/${incident.id}/evidence`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ imageUrl: optimizedDataUrl })
+          });
+          if (res.status === 401) {
+            onAuthError?.();
+            return;
+          }
+          const data = await res.json();
+          if (data.success && data.incident) {
+            incident.evidenceImages = data.incident.evidenceImages;
+          }
         }
+        
+        // Auto-select latest image index
+        const newLen = incident.evidenceImages?.length || 1;
+        setSelectedImageIndex(Math.max(0, newLen - 1));
+      } catch (err: any) {
+        console.error('Error attaching image:', err);
+        alert('Error al adjuntar la imagen: ' + (err.message || 'Intente nuevamente.'));
+      } finally {
+        setUploadingImage(false);
+        e.target.value = '';
       }
-      
-      // Auto-select latest image index
-      const newLen = incident.evidenceImages?.length || 1;
-      setSelectedImageIndex(Math.max(0, newLen - 1));
-    } catch (err: any) {
-      console.error('Error attaching image:', err);
-      alert('Error al adjuntar la imagen: ' + (err.message || 'Intente nuevamente.'));
-    } finally {
-      setUploadingImage(false);
-      e.target.value = '';
-    }
+    };
+
+    runWithAuth('adjuntar una fotografía de evidencia', () => {
+      uploadPhoto();
+    });
   };
 
   const getStatusBadge = (status: IncidentStatus) => {
@@ -195,10 +226,12 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
             {onDeleteIncident && (
               <button
                 onClick={() => {
-                  if (window.confirm(`¿Estás seguro de eliminar el registro #${incident.id} - "${incident.title}"?`)) {
-                    onDeleteIncident(incident.id);
-                    onClose();
-                  }
+                  runWithAuth(`eliminar el registro #${incident.id}`, () => {
+                    if (window.confirm(`¿Estás seguro de eliminar el registro #${incident.id} - "${incident.title}"?`)) {
+                      onDeleteIncident(incident.id);
+                      onClose();
+                    }
+                  });
                 }}
                 className="p-2 text-red-600 hover:text-white bg-red-50 hover:bg-red-600 rounded-xl transition-colors border border-red-200 hover:border-red-600 shadow-2xs group/modal-del"
                 title="Eliminar este registro en caso de error"
@@ -479,10 +512,12 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  if (window.confirm(`¿Deseas eliminar permanentemente el registro #${incident.id} - "${incident.title}"?`)) {
-                    onDeleteIncident(incident.id);
-                    onClose();
-                  }
+                  runWithAuth(`eliminar el registro #${incident.id}`, () => {
+                    if (window.confirm(`¿Deseas eliminar permanentemente el registro #${incident.id} - "${incident.title}"?`)) {
+                      onDeleteIncident(incident.id);
+                      onClose();
+                    }
+                  });
                 }}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-red-600 hover:text-white bg-red-50 hover:bg-red-600 border border-red-200 hover:border-red-600 rounded-xl transition-all shadow-2xs group"
                 title="Eliminar este registro en caso de error"

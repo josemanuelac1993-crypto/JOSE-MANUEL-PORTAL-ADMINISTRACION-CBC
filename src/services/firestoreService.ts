@@ -1,39 +1,116 @@
-import { 
-  getFirestore, 
-  collection, 
-  doc, 
-  getDoc, 
-  getDocs, 
-  setDoc, 
-  deleteDoc, 
-  writeBatch, 
-  onSnapshot, 
-  query, 
-  orderBy,
-  getDocFromServer
+import {
+  getFirestore,
+  initializeFirestore,
+  collection,
+  doc,
+  getDocs,
+  setDoc,
+  deleteDoc,
+  writeBatch,
+  onSnapshot,
+  getDocFromServer,
+  Firestore
 } from 'firebase/firestore';
 import { User } from 'firebase/auth';
-import { app } from './googleAuth';
+import { app, auth } from './googleAuth';
 import { Incident, DocumentFolder, StoredDocument } from '../types';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-// Initialize Firestore on user's dedicated project database
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+// Initialize Firestore with auto-detected long polling to avoid gRPC/WebChannel idle Listen stream disconnects in proxy/iframe environments
+function createFirestoreClient(): Firestore {
+  try {
+    return initializeFirestore(
+      app,
+      { experimentalAutoDetectLongPolling: true },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  }
+}
+
+export const db = createFirestoreClient();
 
 // Clean collection namespace for 2026 releases
 export const INCIDENTS_COLLECTION = 'novedades_tesalia_2026';
 
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+export function isFirestoreQuotaError(error: unknown): boolean {
+  const code = (error as any)?.code || '';
+  const msg = error instanceof Error ? error.message : String(error || '');
+  return (
+    code === 'resource-exhausted' ||
+    msg.includes('Quota limit exceeded') ||
+    msg.includes('Quota exceeded')
+  );
+}
+
+function isPermissionDeniedError(error: unknown): boolean {
+  const code = (error as any)?.code || '';
+  const msg = error instanceof Error ? error.message : String(error || '');
+  return code === 'permission-denied' || msg.includes('Missing or insufficient permissions');
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
 // Validate connection to Firestore on initialization
 export async function validateFirestoreConnection(): Promise<boolean> {
   try {
-    await getDocFromServer(doc(db, 'system', 'connection'));
-    console.log('[Firestore] Conexión activa con base de datos:', firebaseConfig.firestoreDatabaseId);
+    await getDocFromServer(doc(db, 'test', 'connection'));
     return true;
   } catch (error: any) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.warn('[Firestore] Cliente en modo offline.');
-    } else {
-      console.info('[Firestore] Conexión validada exitosamente.');
+      console.error('Please check your Firebase configuration.');
+      return false;
     }
     return true;
   }
@@ -45,7 +122,6 @@ export async function validateFirestoreConnection(): Promise<boolean> {
 
 /**
  * Fetch all incidents from Firestore.
- * Prioritizes global and user-linked records.
  */
 export async function fetchIncidentsFromFirestore(): Promise<Incident[]> {
   try {
@@ -53,23 +129,27 @@ export async function fetchIncidentsFromFirestore(): Promise<Incident[]> {
     const snapshot = await getDocs(colRef);
     const incidentMap = new Map<string, Incident>();
 
-    snapshot.forEach(docSnap => {
+    snapshot.forEach((docSnap) => {
       const data = docSnap.data() as Incident;
       const id = data.id || docSnap.id;
       if (id && !incidentMap.has(id)) {
         incidentMap.set(id, {
           ...data,
-          id
+          id,
         });
       }
     });
 
     const incidents = Array.from(incidentMap.values());
-    // Sort descending by timestamp
     incidents.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
     return incidents;
   } catch (error) {
-    console.warn('[Firestore] Info al cargar novedades desde Firestore:', error);
+    if (isPermissionDeniedError(error)) {
+      handleFirestoreError(error, OperationType.LIST, INCIDENTS_COLLECTION);
+    }
+    if (!isFirestoreQuotaError(error)) {
+      console.info('[Firestore] Usando caché/servidor local para novedades.');
+    }
     return [];
   }
 }
@@ -82,7 +162,7 @@ export async function saveIncidentToFirestore(incident: Incident, user?: User | 
     const docRef = doc(db, INCIDENTS_COLLECTION, incident.id);
     const payload: any = {
       ...incident,
-      updatedAt: new Date().toISOString()
+      updatedAt: new Date().toISOString(),
     };
 
     if (user) {
@@ -93,13 +173,17 @@ export async function saveIncidentToFirestore(incident: Incident, user?: User | 
 
     await setDoc(docRef, payload, { merge: true });
 
-    // Also mirror to user specific collection if signed in with Google
     if (user?.uid) {
       const userDocRef = doc(db, 'users', user.uid, 'incidents', incident.id);
       await setDoc(userDocRef, payload, { merge: true });
     }
   } catch (error: any) {
-    console.warn('[Firestore] Alerta al guardar en Firestore (continuando con persistencia local):', error?.message || error);
+    if (isPermissionDeniedError(error)) {
+      handleFirestoreError(error, OperationType.WRITE, `${INCIDENTS_COLLECTION}/${incident.id}`);
+    }
+    if (!isFirestoreQuotaError(error)) {
+      console.info('[Firestore] Respaldo local conservado:', error?.message || error);
+    }
   }
 }
 
@@ -120,7 +204,7 @@ export async function saveBatchIncidentsToFirestore(incidents: Incident[], user?
         const docRef = doc(db, INCIDENTS_COLLECTION, incident.id);
         const payload: any = {
           ...incident,
-          updatedAt: new Date().toISOString()
+          updatedAt: new Date().toISOString(),
         };
 
         if (user) {
@@ -140,7 +224,12 @@ export async function saveBatchIncidentsToFirestore(incidents: Incident[], user?
       await batch.commit();
     }
   } catch (error: any) {
-    console.warn('[Firestore] Alerta al guardar lote en Firestore (se mantiene persistencia local):', error?.message || error);
+    if (isPermissionDeniedError(error)) {
+      handleFirestoreError(error, OperationType.WRITE, INCIDENTS_COLLECTION);
+    }
+    if (!isFirestoreQuotaError(error)) {
+      console.info('[Firestore] Respaldo local conservado para lote:', error?.message || error);
+    }
   }
 }
 
@@ -154,7 +243,12 @@ export async function deleteIncidentFromFirestore(incidentId: string, user?: Use
       await deleteDoc(doc(db, 'users', user.uid, 'incidents', incidentId));
     }
   } catch (error: any) {
-    console.warn('[Firestore] Alerta al eliminar novedad en Firestore:', error?.message || error);
+    if (isPermissionDeniedError(error)) {
+      handleFirestoreError(error, OperationType.DELETE, `${INCIDENTS_COLLECTION}/${incidentId}`);
+    }
+    if (!isFirestoreQuotaError(error)) {
+      console.info('[Firestore] Novedad eliminada en servidor local.');
+    }
   }
 }
 
@@ -166,19 +260,21 @@ export async function clearAllIncidentsInFirestore(): Promise<void> {
     const colRef = collection(db, INCIDENTS_COLLECTION);
     const snapshot = await getDocs(colRef);
     const batch = writeBatch(db);
-    
-    snapshot.forEach(docSnap => {
+
+    snapshot.forEach((docSnap) => {
       batch.delete(docSnap.ref);
     });
 
     await batch.commit();
   } catch (error: any) {
-    console.warn('[Firestore] Alerta al limpiar novedades:', error?.message || error);
+    if (isPermissionDeniedError(error)) {
+      handleFirestoreError(error, OperationType.DELETE, INCIDENTS_COLLECTION);
+    }
   }
 }
 
 /**
- * Realtime listener for Firestore incidents
+ * Realtime listener for Firestore incidents (attach only when authenticated)
  */
 export function subscribeToIncidents(
   onUpdate: (incidents: Incident[]) => void,
@@ -189,13 +285,13 @@ export function subscribeToIncidents(
     colRef,
     (snapshot) => {
       const incidentMap = new Map<string, Incident>();
-      snapshot.forEach(docSnap => {
+      snapshot.forEach((docSnap) => {
         const data = docSnap.data() as Incident;
         const id = data.id || docSnap.id;
         if (id && !incidentMap.has(id)) {
           incidentMap.set(id, {
             ...data,
-            id
+            id,
           });
         }
       });
@@ -204,8 +300,12 @@ export function subscribeToIncidents(
       onUpdate(incidents);
     },
     (err) => {
-      console.warn('[Firestore] Error en snapshot realtime:', err);
-      if (onError) onError(err);
+      if (isPermissionDeniedError(err)) {
+        handleFirestoreError(err, OperationType.LIST, INCIDENTS_COLLECTION);
+      }
+      if (!isFirestoreQuotaError(err) && onError) {
+        onError(err);
+      }
     }
   );
 }
@@ -218,12 +318,14 @@ export async function fetchFoldersFromFirestore(): Promise<DocumentFolder[]> {
   try {
     const snapshot = await getDocs(collection(db, 'folders'));
     const folders: DocumentFolder[] = [];
-    snapshot.forEach(docSnap => {
+    snapshot.forEach((docSnap) => {
       folders.push(docSnap.data() as DocumentFolder);
     });
     return folders;
   } catch (error) {
-    console.warn('[Firestore] Error al cargar carpetas:', error);
+    if (isPermissionDeniedError(error)) {
+      handleFirestoreError(error, OperationType.LIST, 'folders');
+    }
     return [];
   }
 }
@@ -237,7 +339,9 @@ export async function saveFoldersToFirestore(folders: DocumentFolder[]): Promise
     }
     await batch.commit();
   } catch (error) {
-    console.warn('[Firestore] Error al guardar carpetas:', error);
+    if (isPermissionDeniedError(error)) {
+      handleFirestoreError(error, OperationType.WRITE, 'folders');
+    }
   }
 }
 
@@ -245,12 +349,14 @@ export async function fetchDocumentsFromFirestore(): Promise<StoredDocument[]> {
   try {
     const snapshot = await getDocs(collection(db, 'documents'));
     const documents: StoredDocument[] = [];
-    snapshot.forEach(docSnap => {
+    snapshot.forEach((docSnap) => {
       documents.push(docSnap.data() as StoredDocument);
     });
     return documents;
   } catch (error) {
-    console.warn('[Firestore] Error al cargar documentos:', error);
+    if (isPermissionDeniedError(error)) {
+      handleFirestoreError(error, OperationType.LIST, 'documents');
+    }
     return [];
   }
 }
@@ -260,7 +366,9 @@ export async function saveDocumentToFirestore(document: StoredDocument): Promise
     const ref = doc(db, 'documents', document.id);
     await setDoc(ref, document, { merge: true });
   } catch (error) {
-    console.warn('[Firestore] Error al guardar documento:', error);
+    if (isPermissionDeniedError(error)) {
+      handleFirestoreError(error, OperationType.WRITE, `documents/${document.id}`);
+    }
   }
 }
 
@@ -268,6 +376,8 @@ export async function deleteDocumentFromFirestore(docId: string): Promise<void> 
   try {
     await deleteDoc(doc(db, 'documents', docId));
   } catch (error) {
-    console.warn('[Firestore] Error al eliminar documento:', error);
+    if (isPermissionDeniedError(error)) {
+      handleFirestoreError(error, OperationType.DELETE, `documents/${docId}`);
+    }
   }
 }

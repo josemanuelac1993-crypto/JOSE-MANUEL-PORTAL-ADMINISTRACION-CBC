@@ -14,7 +14,9 @@ import {
   HardDrive,
   Download,
   CloudCheck,
-  CheckCircle2
+  CheckCircle2,
+  Lock,
+  Unlock
 } from 'lucide-react';
 import { downloadOfficialExcelTemplate } from '../utils/excelTemplateGenerator';
 
@@ -36,6 +38,8 @@ interface HeaderProps {
   selectedMonth: string;
   onChangeMonth: (m: string) => void;
   months: string[];
+  isConsoleAuthorized?: boolean;
+  onToggleConsoleAuth?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -55,7 +59,9 @@ export const Header: React.FC<HeaderProps> = ({
   branches,
   selectedMonth,
   onChangeMonth,
-  months
+  months,
+  isConsoleAuthorized = false,
+  onToggleConsoleAuth
 }) => {
   const isAdmin = currentOperator.id === 'usr-admin';
 
@@ -238,6 +244,34 @@ export const Header: React.FC<HeaderProps> = ({
           </div>
 
           <div className="flex items-center gap-2.5 text-[10.5px] text-slate-500">
+            {onToggleConsoleAuth && (
+              <button
+                type="button"
+                onClick={onToggleConsoleAuth}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-bold border transition-colors ${
+                  isConsoleAuthorized
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
+                    : 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
+                }`}
+                title={
+                  isConsoleAuthorized
+                    ? 'Sesión autorizada para cargas e inicio de sesión Google. Haz clic para bloquear.'
+                    : 'Se requiere contraseña operativa para cargar información o iniciar sesión Google. Haz clic para autorizar.'
+                }
+              >
+                {isConsoleAuthorized ? (
+                  <>
+                    <Unlock className="w-3 h-3 text-emerald-600" />
+                    <span>Consola Autorizada</span>
+                  </>
+                ) : (
+                  <>
+                    <Lock className="w-3 h-3 text-amber-700" />
+                    <span>Carga Protegida</span>
+                  </>
+                )}
+              </button>
+            )}
             <span className="inline-flex items-center gap-1">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping"></span>
               <span className="text-emerald-700 font-bold">Consola Activa</span>

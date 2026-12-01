@@ -17,12 +17,21 @@ import {
 interface AIUploadModalProps {
   onClose: () => void;
   onImportIncidents: (incidents: any[]) => void;
+  consoleToken?: string | null;
+  onAuthError?: () => void;
 }
 
 export const AIUploadModal: React.FC<AIUploadModalProps> = ({
   onClose,
-  onImportIncidents
+  onImportIncidents,
+  consoleToken,
+  onAuthError
 }) => {
+  const getAuthHeaders = (): Record<string, string> => {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (consoleToken) headers.Authorization = `Bearer ${consoleToken}`;
+    return headers;
+  };
   const [file, setFile] = useState<File | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
@@ -82,7 +91,7 @@ export const AIUploadModal: React.FC<AIUploadModalProps> = ({
         backupReader.onload = () => {
           fetch('/api/local-storage/save-excel', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: getAuthHeaders(),
             body: JSON.stringify({
               fileName: uploadedFile.name,
               fileData: backupReader.result
@@ -94,7 +103,7 @@ export const AIUploadModal: React.FC<AIUploadModalProps> = ({
 
       const response = await fetch('/api/ai/analyze-document', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders(),
         body: JSON.stringify({
           fileName,
           fileMimeType: uploadedFile.type,
@@ -102,6 +111,11 @@ export const AIUploadModal: React.FC<AIUploadModalProps> = ({
           fileText
         })
       });
+
+      if (response.status === 401) {
+        onAuthError?.();
+        throw new Error('Se requiere contraseña de consola autorizada para analizar y cargar archivos.');
+      }
 
       const data = await response.json();
 
@@ -205,14 +219,20 @@ export const AIUploadModal: React.FC<AIUploadModalProps> = ({
 
     fetch('/api/ai/analyze-document', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: getAuthHeaders(),
       body: JSON.stringify({
         fileName: mockName,
         fileMimeType: mockType,
         fileText: mockContent
       })
     })
-      .then(res => res.json())
+      .then(async res => {
+        if (res.status === 401) {
+          onAuthError?.();
+          throw new Error('Se requiere contraseña de consola autorizada para analizar archivos.');
+        }
+        return res.json();
+      })
       .then(data => {
         if (!data.success) throw new Error(data.error);
         setResult(data.result);

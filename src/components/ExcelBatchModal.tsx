@@ -32,6 +32,8 @@ interface ExcelBatchModalProps {
   onImportBatch: (incidents: any[], keepExisting: boolean) => Promise<void>;
   onBackupToDrive?: () => Promise<void>;
   hasDriveAccess?: boolean;
+  consoleToken?: string | null;
+  onAuthError?: () => void;
 }
 
 export const ExcelBatchModal: React.FC<ExcelBatchModalProps> = ({
@@ -39,7 +41,14 @@ export const ExcelBatchModal: React.FC<ExcelBatchModalProps> = ({
   onImportBatch,
   onBackupToDrive,
   hasDriveAccess = false,
+  consoleToken,
+  onAuthError,
 }) => {
+  const getAuthHeaders = (): Record<string, string> => {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (consoleToken) headers.Authorization = `Bearer ${consoleToken}`;
+    return headers;
+  };
   const [file, setFile] = useState<File | null>(null);
   const [loading, setLoading] = useState(false);
   const [rows, setRows] = useState<ParsedBatchRow[]>([]);
@@ -86,7 +95,7 @@ export const ExcelBatchModal: React.FC<ExcelBatchModalProps> = ({
         reader.onload = () => {
           fetch('/api/local-storage/save-excel', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: getAuthHeaders(),
             body: JSON.stringify({
               fileName: uploadedFile.name,
               fileData: reader.result
@@ -150,12 +159,16 @@ export const ExcelBatchModal: React.FC<ExcelBatchModalProps> = ({
       if (typeof dataUrl === 'string' && dataUrl.startsWith('data:image/')) {
         const uploadRes = await fetch('/api/uploads/base64', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAuthHeaders(),
           body: JSON.stringify({ dataUrl, prefix: 'batch' })
         });
-        const uploadData = await uploadRes.json();
-        if (uploadData.success && uploadData.url) {
-          finalUrl = uploadData.url;
+        if (uploadRes.status === 401) {
+          onAuthError?.();
+        } else {
+          const uploadData = await uploadRes.json();
+          if (uploadData.success && uploadData.url) {
+            finalUrl = uploadData.url;
+          }
         }
       }
 
@@ -198,9 +211,13 @@ export const ExcelBatchModal: React.FC<ExcelBatchModalProps> = ({
       let finalUrl = optimized;
       const uploadRes = await fetch('/api/uploads/base64', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders(),
         body: JSON.stringify({ dataUrl: optimized, prefix: 'row-custom' })
       });
+      if (uploadRes.status === 401) {
+        onAuthError?.();
+        return;
+      }
       const uploadData = await uploadRes.json();
       if (uploadData.success && uploadData.url) {
         finalUrl = uploadData.url;

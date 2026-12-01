@@ -39,6 +39,8 @@ interface GoogleWorkspaceModalProps {
   onAuthLogout: () => void;
   onRestoreIncidents: (restoredIncidents: Incident[]) => void;
   onLoadExcelFromDrive?: (fileBuffer: ArrayBuffer, fileName: string) => void;
+  consoleToken?: string | null;
+  onRequireConsoleAuth?: (actionLabel: string, onSuccess: () => void) => void;
 }
 
 export const GoogleWorkspaceModal: React.FC<GoogleWorkspaceModalProps> = ({
@@ -50,6 +52,8 @@ export const GoogleWorkspaceModal: React.FC<GoogleWorkspaceModalProps> = ({
   onAuthLogout,
   onRestoreIncidents,
   onLoadExcelFromDrive,
+  consoleToken,
+  onRequireConsoleAuth,
 }) => {
   const [activeTab, setActiveTab] = useState<'BACKUPS' | 'SHEETS' | 'IMPORT_DRIVE'>('BACKUPS');
   const [isLoggingIn, setIsLoggingIn] = useState(false);
@@ -100,8 +104,8 @@ export const GoogleWorkspaceModal: React.FC<GoogleWorkspaceModalProps> = ({
     }
   };
 
-  // Google Sign In
-  const handleGoogleLogin = async () => {
+  // Google Sign In (requires console password authorization)
+  const performGoogleSignIn = async () => {
     setIsLoggingIn(true);
     setActionMessage(null);
     try {
@@ -123,6 +127,16 @@ export const GoogleWorkspaceModal: React.FC<GoogleWorkspaceModalProps> = ({
     } finally {
       setIsLoggingIn(false);
     }
+  };
+
+  const handleGoogleLogin = () => {
+    if (!consoleToken && onRequireConsoleAuth) {
+      onRequireConsoleAuth('iniciar sesión con Google', () => {
+        performGoogleSignIn();
+      });
+      return;
+    }
+    performGoogleSignIn();
   };
 
   // Logout

@@ -47,6 +47,9 @@ interface DocumentDriveViewProps {
   onRefresh: () => void;
   showToast: (msg: string) => void;
   onIncidentCreated?: (incident: Incident, doc: StoredDocument) => void;
+  consoleToken?: string | null;
+  onRequireConsoleAuth?: (actionLabel: string, onSuccess: () => void) => void;
+  onAuthError?: () => void;
 }
 
 export const DocumentDriveView: React.FC<DocumentDriveViewProps> = ({
@@ -56,7 +59,10 @@ export const DocumentDriveView: React.FC<DocumentDriveViewProps> = ({
   selectedBranch,
   onRefresh,
   showToast,
-  onIncidentCreated
+  onIncidentCreated,
+  consoleToken,
+  onRequireConsoleAuth,
+  onAuthError
 }) => {
   const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
@@ -118,6 +124,14 @@ export const DocumentDriveView: React.FC<DocumentDriveViewProps> = ({
     return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
   }
 
+  const runWithConsoleAuth = (actionLabel: string, action: () => void) => {
+    if (consoleToken || !onRequireConsoleAuth) {
+      action();
+    } else {
+      onRequireConsoleAuth(actionLabel, action);
+    }
+  };
+
   // Handle Upload
   const handleUploadSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -128,9 +142,11 @@ export const DocumentDriveView: React.FC<DocumentDriveViewProps> = ({
       const reader = new FileReader();
       reader.onload = async () => {
         const fileData = reader.result as string;
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (consoleToken) headers.Authorization = `Bearer ${consoleToken}`;
         const res = await fetch('/api/documents/upload', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: JSON.stringify({
             fileName: uploadFile.name,
             fileData,
@@ -142,6 +158,11 @@ export const DocumentDriveView: React.FC<DocumentDriveViewProps> = ({
             uploaderRole: currentOperator.role
           })
         });
+        if (res.status === 401) {
+          onAuthError?.();
+          setUploading(false);
+          return;
+        }
         const data = await res.json();
         if (data.success) {
           showToast(`✓ Archivo "${uploadFile.name}" guardado exitosamente`);
@@ -169,9 +190,11 @@ export const DocumentDriveView: React.FC<DocumentDriveViewProps> = ({
 
     setCreatingFolder(true);
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (consoleToken) headers.Authorization = `Bearer ${consoleToken}`;
       const res = await fetch('/api/folders', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           name: newFolderName.trim(),
           color: newFolderColor,
@@ -179,6 +202,10 @@ export const DocumentDriveView: React.FC<DocumentDriveViewProps> = ({
           icon: 'Folder'
         })
       });
+      if (res.status === 401) {
+        onAuthError?.();
+        return;
+      }
       const data = await res.json();
       if (data.success) {
         showToast(`✓ Carpeta "${newFolderName}" creada con éxito`);
@@ -196,17 +223,25 @@ export const DocumentDriveView: React.FC<DocumentDriveViewProps> = ({
 
   // Handle Delete Document
   const handleDeleteDoc = async (id: string, name: string) => {
-    if (!window.confirm(`¿Estás seguro de eliminar el archivo "${name}" del repositorio?`)) return;
-    try {
-      const res = await fetch(`/api/documents/${id}`, { method: 'DELETE' });
-      const data = await res.json();
-      if (data.success) {
-        showToast('✓ Archivo eliminado del repositorio');
-        onRefresh();
+    runWithConsoleAuth(`eliminar "${name}" del repositorio`, async () => {
+      if (!window.confirm(`¿Estás seguro de eliminar el archivo "${name}" del repositorio?`)) return;
+      try {
+        const headers: Record<string, string> = {};
+        if (consoleToken) headers.Authorization = `Bearer ${consoleToken}`;
+        const res = await fetch(`/api/documents/${id}`, { method: 'DELETE', headers });
+        if (res.status === 401) {
+          onAuthError?.();
+          return;
+        }
+        const data = await res.json();
+        if (data.success) {
+          showToast('✓ Archivo eliminado del repositorio');
+          onRefresh();
+        }
+      } catch (err) {
+        console.error('Error deleting doc:', err);
       }
-    } catch (err) {
-      console.error('Error deleting doc:', err);
-    }
+    });
   };
 
   // Icon Helper per file type
@@ -378,10 +413,10 @@ export const DocumentDriveView: React.FC<DocumentDriveViewProps> = ({
           <div className="flex items-center gap-2 flex-wrap">
             <button
               type="button"
-              onClick={() => {
+              onClick={() => runWithConsoleAuth('subir un archivo al repositorio', () => {
                 setTargetFolderId(activeFolderId || folders[0]?.id || 'folder-informes');
                 setShowUploadModal(true);
-              }}
+              })}
               className="bg-slate-900 hover:bg-slate-800 text-white font-bold px-4 py-2 rounded-xl text-xs shadow-xs flex items-center gap-2 transition-all hover:scale-[1.02]"
             >
               <Upload className="w-4 h-4 text-teal-400" />
@@ -390,7 +425,7 @@ export const DocumentDriveView: React.FC<DocumentDriveViewProps> = ({
 
             <button
               type="button"
-              onClick={() => setShowNewFolderModal(true)}
+              onClick={() => runWithConsoleAuth('crear una nueva carpeta en el repositorio', () => setShowNewFolderModal(true))}
               className="bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 font-bold px-3.5 py-2 rounded-xl text-xs flex items-center gap-1.5 transition-colors"
             >
               <FolderPlus className="w-4 h-4 text-teal-600" />
@@ -546,10 +581,10 @@ export const DocumentDriveView: React.FC<DocumentDriveViewProps> = ({
               </p>
             </div>
             <button
-              onClick={() => {
+              onClick={() => runWithConsoleAuth('subir el primer archivo al repositorio', () => {
                 setTargetFolderId(activeFolderId || folders[0]?.id || 'folder-informes');
                 setShowUploadModal(true);
-              }}
+              })}
               className="bg-slate-900 hover:bg-slate-800 text-white font-bold px-5 py-2.5 rounded-xl text-xs shadow-xs inline-flex items-center gap-2 transition-all"
             >
               <Upload className="w-4 h-4 text-teal-400" />
@@ -644,7 +679,7 @@ export const DocumentDriveView: React.FC<DocumentDriveViewProps> = ({
                   <div className="pt-2">
                     <button
                       type="button"
-                      onClick={() => setAssigningDoc(doc)}
+                      onClick={() => runWithConsoleAuth('analizar o asignar documento a la matriz', () => setAssigningDoc(doc))}
                       className={`w-full py-1.5 px-2.5 rounded-xl text-[11px] font-bold transition-all flex items-center justify-center gap-1.5 shadow-2xs ${
                         doc.assignedIncidentId
                           ? 'bg-emerald-50 text-emerald-800 hover:bg-emerald-100 border border-emerald-200'
@@ -727,7 +762,7 @@ export const DocumentDriveView: React.FC<DocumentDriveViewProps> = ({
                         <div className="flex items-center justify-end gap-1.5">
                           <button
                             type="button"
-                            onClick={() => setAssigningDoc(doc)}
+                            onClick={() => runWithConsoleAuth('analizar o asignar documento a la matriz', () => setAssigningDoc(doc))}
                             className={`px-2.5 py-1 rounded-lg text-[10px] font-bold flex items-center gap-1 transition-all ${
                               doc.assignedIncidentId
                                 ? 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200'
@@ -1132,11 +1167,11 @@ export const DocumentDriveView: React.FC<DocumentDriveViewProps> = ({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => {
+                  onClick={() => runWithConsoleAuth('asignar este documento a la matriz', () => {
                     const docToAssign = previewDoc;
                     setPreviewDoc(null);
                     setAssigningDoc(docToAssign);
-                  }}
+                  })}
                   className="inline-flex items-center gap-1.5 bg-red-600 hover:bg-red-700 text-white font-bold px-3.5 py-1.5 rounded-xl text-xs shadow-xs transition-all"
                 >
                   <Wand2 className="w-3.5 h-3.5" />
@@ -1157,6 +1192,8 @@ export const DocumentDriveView: React.FC<DocumentDriveViewProps> = ({
         <DocumentAssignModal
           document={assigningDoc}
           currentOperator={currentOperator}
+          consoleToken={consoleToken}
+          onAuthError={onAuthError}
           onClose={() => setAssigningDoc(null)}
           onIncidentCreated={(newIncident, updatedDoc) => {
             showToast(`✓ Novedad ${newIncident.id} creada y asignada a "${newIncident.item}"`);
