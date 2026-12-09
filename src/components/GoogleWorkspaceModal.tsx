@@ -570,7 +570,7 @@ export const GoogleWorkspaceModal: React.FC<GoogleWorkspaceModalProps> = ({
                         Hojas de Cálculo y Archivos Excel en tu Google Drive
                       </h4>
                       <p className="text-[11px] text-slate-500">
-                        Selecciona cualquier archivo para abrirlo directamente en el Procesador Batch de Excel.
+                        Selecciona cualquier archivo para abrirlo directamente en la Carga Unificada IA / Batch.
                       </p>
                     </div>
 
@@ -611,7 +611,7 @@ export const GoogleWorkspaceModal: React.FC<GoogleWorkspaceModalProps> = ({
                             disabled={loading}
                             className="bg-purple-50 hover:bg-purple-100 text-purple-800 border border-purple-200 px-3 py-1 rounded-lg text-xs font-bold transition-colors shadow-2xs"
                           >
-                            Cargar en Batch
+                            Cargar con IA / Batch
                           </button>
                         </div>
                       ))}

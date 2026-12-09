@@ -25,8 +25,7 @@ interface HeaderProps {
   googleUser?: User | null;
   onOpenOperatorModal: () => void;
   onOpenNewIncident: () => void;
-  onOpenAIUpload: () => void;
-  onOpenExcelBatch?: () => void;
+  onOpenUnifiedUpload: () => void;
   onOpenGoogleWorkspace?: () => void;
   isGoogleConnected?: boolean;
   onOpenAIChat?: () => void;
@@ -47,8 +46,7 @@ export const Header: React.FC<HeaderProps> = ({
   googleUser,
   onOpenOperatorModal,
   onOpenNewIncident,
-  onOpenAIUpload,
-  onOpenExcelBatch,
+  onOpenUnifiedUpload,
   onOpenGoogleWorkspace,
   isGoogleConnected = false,
   onOpenAIChat,
@@ -161,14 +159,15 @@ export const Header: React.FC<HeaderProps> = ({
               </button>
             )}
 
-            {/* AI Document Upload Button */}
+            {/* Unified IA + Batch Upload Button */}
             <button
-              onClick={onOpenAIUpload}
-              className="flex items-center gap-1.5 bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-700 hover:to-emerald-700 text-white px-2.5 py-1 rounded-lg text-xs font-bold shadow-xs transition-all hover:scale-[1.02] active:scale-[0.98]"
+              onClick={onOpenUnifiedUpload}
+              className="flex items-center gap-1.5 bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-700 hover:to-emerald-700 text-white px-3 py-1 rounded-lg text-xs font-bold shadow-xs transition-all hover:scale-[1.02] active:scale-[0.98]"
+              title="Carga unificada IA + Batch desde Excel, Word, PDF o Fotos (extrae fotos de celdas y clasifica automáticamente)"
             >
               <Sparkles className="w-3.5 h-3.5 text-teal-100" />
-              <span>Cargar con IA</span>
-              <span className="hidden sm:inline text-[9.5px] bg-black/20 px-1 py-0.5 rounded font-mono">Word/Excel</span>
+              <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-100" />
+              <span>Carga IA / Batch</span>
             </button>
 
             {/* New Incident Button for Console Operators */}
@@ -179,18 +178,6 @@ export const Header: React.FC<HeaderProps> = ({
               <PlusCircle className="w-3.5 h-3.5" />
               <span>Registrar Novedad</span>
             </button>
-
-            {/* Batch Button (en reemplazo de Descargar Matriz Excel) */}
-            {onOpenExcelBatch && (
-              <button
-                onClick={onOpenExcelBatch}
-                className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white px-2.5 py-1 rounded-lg text-xs font-bold shadow-xs transition-all hover:scale-[1.02] active:scale-[0.98]"
-                title="Actualizar en Batch desde Excel y asignar fotos a novedades"
-              >
-                <FileSpreadsheet className="w-3.5 h-3.5" />
-                <span>Batch</span>
-              </button>
-            )}
 
             {/* Official Word Report Button */}
             {onOpenExecutiveReport && (

@@ -1,12 +1,13 @@
 import express from 'express';
-import http from 'http';
-import crypto from 'crypto';
+import { GoogleGenAI } from '@google/genai';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
-import { exec } from 'child_process';
 import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
+import mammoth from 'mammoth';
+import * as XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
 import { initializeApp as initFirebaseServer, getApps as getServerApps, getApp as getServerApp } from 'firebase/app';
 import { 
   getFirestore as getFirestoreServer, 
@@ -19,16 +20,11 @@ import {
 } from 'firebase/firestore';
 
 const require = createRequire(import.meta.url);
-let pdfParseCached: any = null;
-function getPdfParse() {
-  if (!pdfParseCached) {
-    try {
-      pdfParseCached = require('pdf-parse');
-    } catch (e) {
-      console.warn('pdf-parse could not be loaded:', e);
-    }
-  }
-  return pdfParseCached;
+let pdfParse: any;
+try {
+  pdfParse = require('pdf-parse');
+} catch (e) {
+  console.warn('pdf-parse could not be loaded:', e);
 }
 
 dotenv.config();
@@ -43,88 +39,15 @@ const PORT = 3000;
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
-// Console Access Password Verification & Signed Session Token (server-side only)
-const CONSOLE_PASSCODE_SALT = 'a0693a618e401b642dbc9b9bce48eadb';
-const CONSOLE_PASSCODE_HASH = 'eb16cf17b9a4f3e06d3f0427e7d088568803f7bc676f651807d130a7ffcbd0a0c295fe51c5ca965f0bdc24e24b5825b2221ffcc3bc5b798a95dbe28047dda15d';
-const CONSOLE_SESSION_SECRET = process.env.CONSOLE_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
-const CONSOLE_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
-
-function verifyConsolePassword(candidate: string): boolean {
-  if (typeof candidate !== 'string' || !candidate) return false;
-  const envPass = (process.env.CONSOLE_ACCESS_PASSWORD || '').trim();
-  if (envPass.length > 0) {
-    const a = crypto.createHash('sha256').update(candidate).digest();
-    const b = crypto.createHash('sha256').update(envPass).digest();
-    return crypto.timingSafeEqual(a, b);
-  }
-  const derived = crypto.scryptSync(candidate, CONSOLE_PASSCODE_SALT, 64);
-  const expected = Buffer.from(CONSOLE_PASSCODE_HASH, 'hex');
-  return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
-}
-
-function createConsoleToken(): string {
-  const payload = Buffer.from(JSON.stringify({
-    role: 'console-operator',
-    iat: Date.now(),
-    exp: Date.now() + CONSOLE_TOKEN_TTL_MS,
-  })).toString('base64url');
-  const sig = crypto.createHmac('sha256', CONSOLE_SESSION_SECRET).update(payload).digest('base64url');
-  return `${payload}.${sig}`;
-}
-
-function verifyConsoleToken(token: string): boolean {
-  try {
-    if (!token || typeof token !== 'string') return false;
-    const parts = token.split('.');
-    if (parts.length !== 2) return false;
-    const [payload, sig] = parts;
-    const expectedSig = crypto.createHmac('sha256', CONSOLE_SESSION_SECRET).update(payload).digest('base64url');
-    const a = Buffer.from(sig);
-    const b = Buffer.from(expectedSig);
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
-    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8'));
-    return typeof parsed?.exp === 'number' && parsed.exp > Date.now();
-  } catch {
-    return false;
-  }
-}
-
-function extractBearerToken(req: express.Request): string {
-  const authHeader = req.headers.authorization || '';
-  return authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-}
-
-function isConsoleAuthorized(req: express.Request): boolean {
-  return verifyConsoleToken(extractBearerToken(req));
-}
-
-function requireConsoleAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
-  if (!isConsoleAuthorized(req)) {
-    return res.status(401).json({
-      success: false,
-      code: 'CONSOLE_AUTH_REQUIRED',
-      error: 'Autorización requerida. Ingresa la contraseña de consola para realizar esta operación.',
-    });
-  }
-  next();
-}
-
-// Lazy-initialize Gemini Client on demand
-let aiClient: any = null;
-async function getAiClient(): Promise<any> {
-  if (!aiClient) {
-    const { GoogleGenAI } = await import('@google/genai');
-    aiClient = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
-  }
-  return aiClient;
-}
+// Initialize Gemini Client
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
 
 // Data persistence with automatic redundancy backup
 const DATA_DIR = path.join(__dirname, 'data');
@@ -135,18 +58,15 @@ const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const DOCUMENTS_FILE = path.join(DATA_DIR, 'documents.json');
 const FOLDERS_FILE = path.join(DATA_DIR, 'folders.json');
 
-// Local dedicated storage on disk D: for files, documents, Excels and backups
-const LOCAL_STORAGE_BASE = path.join(__dirname, 'almacenamiento_local');
-const LOCAL_EXCELS_DIR = path.join(LOCAL_STORAGE_BASE, 'excels_cargados');
-const LOCAL_REPO_DIR = path.join(LOCAL_STORAGE_BASE, 'repositorio_documentos');
-const LOCAL_EVIDENCE_DIR = path.join(LOCAL_STORAGE_BASE, 'evidencias_cctv');
-const LOCAL_BACKUPS_DIR = path.join(LOCAL_STORAGE_BASE, 'respaldos_datos');
-
-[DATA_DIR, UPLOADS_DIR, BACKUPS_DIR, LOCAL_STORAGE_BASE, LOCAL_EXCELS_DIR, LOCAL_REPO_DIR, LOCAL_EVIDENCE_DIR, LOCAL_BACKUPS_DIR].forEach(dir => {
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-});
+if (!fs.existsSync(DATA_DIR)) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+if (!fs.existsSync(UPLOADS_DIR)) {
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+}
+if (!fs.existsSync(BACKUPS_DIR)) {
+  fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+}
 
 const DEFAULT_FOLDERS = [
   {
@@ -237,67 +157,33 @@ try {
 const INITIAL_INCIDENTS: any[] = [];
 const INCIDENTS_COLLECTION = 'novedades_tesalia_2026';
 
-function deduplicateIncidents(list: any[]): any[] {
-  const seen = new Map<string, any>();
-  for (const item of Array.isArray(list) ? list : []) {
-    if (item && item.id && !seen.has(item.id)) {
-      seen.set(item.id, item);
-    }
-  }
-  return Array.from(seen.values());
-}
-
-function getNextIncidentNumber(list: any[]): number {
-  let maxNum = Array.isArray(list) ? list.length : 0;
-  for (const inc of Array.isArray(list) ? list : []) {
-    const match = typeof inc?.id === 'string' && inc.id.match(/^NOV-\d{4}-(\d+)$/);
-    if (match) {
-      const n = parseInt(match[1], 10);
-      if (!isNaN(n) && n > maxNum) maxNum = n;
-    }
-  }
-  return maxNum + 1;
-}
-
 // Helper to load incidents from Google Cloud Firestore
 async function syncFromFirestore(): Promise<any[]> {
   if (!serverDb) return [];
-  // Skip redundant full-collection Firestore reads on startup if local records are already present
-  const existingLocal = getIncidents();
-  if (existingLocal.length > 0) {
-    return existingLocal;
-  }
   try {
     const snap = await getDocsServer(collectionServer(serverDb, INCIDENTS_COLLECTION));
-    const listMap = new Map<string, any>();
+    const list: any[] = [];
     snap.forEach((d: any) => {
       const data = d.data();
-      const id = data.id || d.id;
-      if (id && !listMap.has(id)) {
-        listMap.set(id, { ...data, id });
-      }
+      list.push({ ...data, id: data.id || d.id });
     });
-    const list = Array.from(listMap.values());
     if (list.length > 0) {
       list.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
       try {
-        const serialized = JSON.stringify(list, null, 2);
-        await fs.promises.writeFile(DATA_FILE, serialized, 'utf-8');
-        await fs.promises.writeFile(BACKUP_FILE, serialized, 'utf-8');
+        fs.writeFileSync(DATA_FILE, JSON.stringify(list, null, 2), 'utf-8');
+        fs.writeFileSync(BACKUP_FILE, JSON.stringify(list, null, 2), 'utf-8');
       } catch {}
       console.log(`[Backend] Sincronizadas ${list.length} novedades desde Google Cloud Firestore.`);
       return list;
     }
-  } catch (err: any) {
-    const msg = String(err?.message || err || '');
-    if (msg.includes('Quota') || err?.code === 'resource-exhausted') {
-      console.info('[Backend] Cuota diaria de lecturas de Firestore alcanzada; operando con respaldo local.');
-    } else {
-      console.info('[Backend] Sincronización inicial desde Firestore omitida:', msg);
-    }
+  } catch (err) {
+    console.warn('[Backend] Info al leer desde Firestore:', err);
   }
   return [];
 }
+
+// Run initial sync on boot
+syncFromFirestore().catch(() => {});
 
 function getIncidents(): any[] {
   // 1. Primary storage file
@@ -306,7 +192,7 @@ function getIncidents(): any[] {
       const raw = fs.readFileSync(DATA_FILE, "utf-8");
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
-        return deduplicateIncidents(parsed);
+        return parsed;
       }
     } catch (err) {
       console.error("Error reading data file, checking backup:", err);
@@ -319,7 +205,7 @@ function getIncidents(): any[] {
       const rawBackup = fs.readFileSync(BACKUP_FILE, "utf-8");
       const parsedBackup = JSON.parse(rawBackup);
       if (Array.isArray(parsedBackup)) {
-        return deduplicateIncidents(parsedBackup);
+        return parsedBackup;
       }
     } catch (err) {
       console.error("Error reading backup file:", err);
@@ -331,15 +217,10 @@ function getIncidents(): any[] {
 
 function saveIncidents(data: any[]) {
   try {
-    const list = deduplicateIncidents(Array.isArray(data) ? data : []);
+    const list = Array.isArray(data) ? data : [];
     fs.writeFileSync(DATA_FILE, JSON.stringify(list, null, 2), 'utf-8');
     if (list.length > 0) {
       fs.writeFileSync(BACKUP_FILE, JSON.stringify(list, null, 2), 'utf-8');
-      try {
-        fs.writeFileSync(path.join(LOCAL_BACKUPS_DIR, 'incidents_latest.json'), JSON.stringify(list, null, 2), 'utf-8');
-      } catch (bkErr) {
-        console.warn('Error saving local backup copy:', bkErr);
-      }
     }
 
     // Persist to Google Cloud Firestore asynchronously
@@ -402,32 +283,8 @@ function persistBase64Image(dataUrl: string, prefix: string): string {
 
 // REST API Endpoints
 
-// Console Authorization verification endpoint
-app.post('/api/auth/verify-console-password', (req, res) => {
-  const { password } = req.body || {};
-  if (!verifyConsolePassword(password)) {
-    return res.status(401).json({
-      success: false,
-      error: 'Contraseña incorrecta. Verifica la clave operativa de consola.',
-    });
-  }
-  const token = createConsoleToken();
-  res.json({
-    success: true,
-    token,
-    expiresInMs: CONSOLE_TOKEN_TTL_MS,
-  });
-});
-
-app.get('/api/auth/console-status', (req, res) => {
-  res.json({
-    success: true,
-    authenticated: isConsoleAuthorized(req),
-  });
-});
-
 // Upload single base64 image and return persistent static URL
-app.post('/api/uploads/base64', requireConsoleAuth, (req, res) => {
+app.post('/api/uploads/base64', (req, res) => {
   try {
     const { dataUrl, prefix = 'upload' } = req.body;
     if (!dataUrl) {
@@ -443,9 +300,7 @@ app.post('/api/uploads/base64', requireConsoleAuth, (req, res) => {
 // Download official Excel batch template (.xlsx) with native data validation dropdowns
 app.get('/api/template/excel', async (req, res) => {
   try {
-    const ExcelJSModule = await import('exceljs');
-    const ExcelJSCtor = (ExcelJSModule as any).default || ExcelJSModule;
-    const wb = new ExcelJSCtor.Workbook();
+    const wb = new ExcelJS.Workbook();
     wb.creator = 'Tesalia CBC - Consola Liderman';
     wb.created = new Date();
 
@@ -670,18 +525,14 @@ app.get('/api/incidents', async (req, res) => {
 });
 
 // 2. Create single incident (from Console Operator manual form)
-app.post('/api/incidents', requireConsoleAuth, (req, res) => {
+app.post('/api/incidents', (req, res) => {
   const newIncident = req.body;
   if (!newIncident.title || !newIncident.branch || !newIncident.mainSection) {
     return res.status(400).json({ success: false, error: 'Faltan campos obligatorios: título, sucursal o sección principal.' });
   }
 
   const incidents = getIncidents();
-  const existingIds = new Set(incidents.map((i: any) => i.id));
-  let nextNum = getNextIncidentNumber(incidents);
-  while (existingIds.has(`NOV-2026-${String(nextNum).padStart(3, '0')}`)) {
-    nextNum++;
-  }
+  const nextNum = incidents.length + 1;
   const padNum = String(nextNum).padStart(3, '0');
   
   const created = {
@@ -718,6 +569,7 @@ app.post('/api/incidents', requireConsoleAuth, (req, res) => {
       type: 'MANUAL',
       analyzedByAI: false
     },
+    updatedAt: new Date().toISOString(),
     followUps: newIncident.followUps || []
   };
 
@@ -727,33 +579,81 @@ app.post('/api/incidents', requireConsoleAuth, (req, res) => {
   res.status(201).json({ success: true, incident: created });
 });
 
-// 3. Update an existing incident (status change, title edit, follow up, legio ticket)
-app.put('/api/incidents/:id', requireConsoleAuth, (req, res) => {
-  const { id } = req.params;
-  const updates = { ...(req.body || {}) };
-  if (typeof updates.title === 'string') {
-    const trimmedTitle = updates.title.trim();
-    if (!trimmedTitle) {
-      return res.status(400).json({ success: false, error: 'El título de la novedad no puede estar vacío.' });
+// 3. Update an existing incident (title, status change, follow up, legio ticket) with full sync
+app.put('/api/incidents/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { fullIncident, ...updates } = req.body || {};
+    let incidents = getIncidents();
+    let index = incidents.findIndex((inc: any) => inc.id === id);
+
+    if (index === -1 && serverDb) {
+      await syncFromFirestore();
+      incidents = getIncidents();
+      index = incidents.findIndex((inc: any) => inc.id === id);
     }
-    updates.title = trimmedTitle;
+
+    let updated: any;
+    if (index === -1) {
+      if (fullIncident && typeof fullIncident === 'object') {
+        updated = {
+          ...fullIncident,
+          ...updates,
+          id,
+          updatedAt: new Date().toISOString(),
+        };
+        incidents.unshift(updated);
+      } else {
+        return res.status(404).json({ success: false, error: 'Incidente no encontrado' });
+      }
+    } else {
+      updated = {
+        ...incidents[index],
+        ...updates,
+        id,
+        updatedAt: new Date().toISOString(),
+      };
+      incidents[index] = updated;
+    }
+
+    saveIncidents(incidents);
+
+    // Guarantee synchronous Cloud Firestore write when serverDb is active
+    if (serverDb) {
+      try {
+        await setDocServer(docServer(serverDb, INCIDENTS_COLLECTION, id), updated, { merge: true });
+      } catch (fsErr) {
+        console.warn('[Backend] Warning updating single incident in Firestore:', fsErr);
+      }
+    }
+
+    // If title changed, synchronize linked documents in repository & Firestore
+    if (typeof updates.title === 'string' && updates.title.trim()) {
+      const docs = getDocuments();
+      let docsChanged = false;
+      for (const d of docs) {
+        if (d.assignedIncidentId === id && d.assignedIncidentTitle !== updated.title) {
+          d.assignedIncidentTitle = updated.title;
+          docsChanged = true;
+          if (serverDb) {
+            setDocServer(docServer(serverDb, 'documents', d.id), { assignedIncidentTitle: updated.title }, { merge: true }).catch(() => {});
+          }
+        }
+      }
+      if (docsChanged) {
+        saveDocuments(docs);
+      }
+    }
+
+    res.json({ success: true, incident: updated });
+  } catch (err: any) {
+    console.error('Error in PUT /api/incidents/:id:', err);
+    res.status(500).json({ success: false, error: err.message || 'Error al actualizar la novedad.' });
   }
-
-  const incidents = getIncidents();
-  const index = incidents.findIndex((inc: any) => inc.id === id);
-
-  if (index === -1) {
-    return res.status(404).json({ success: false, error: 'Incidente no encontrado' });
-  }
-
-  incidents[index] = { ...incidents[index], ...updates };
-  saveIncidents(incidents);
-
-  res.json({ success: true, incident: incidents[index] });
 });
 
 // 4. Delete an incident
-app.delete('/api/incidents/:id', requireConsoleAuth, (req, res) => {
+app.delete('/api/incidents/:id', (req, res) => {
   const { id } = req.params;
   let incidents = getIncidents();
   const filtered = incidents.filter((inc: any) => inc.id !== id);
@@ -765,7 +665,7 @@ app.delete('/api/incidents/:id', requireConsoleAuth, (req, res) => {
 });
 
 // Clear all incidents (start from scratch)
-app.post('/api/incidents/clear', requireConsoleAuth, async (req, res) => {
+app.post('/api/incidents/clear', async (req, res) => {
   saveIncidents([]);
   if (serverDb) {
     try {
@@ -782,7 +682,7 @@ app.post('/api/incidents/clear', requireConsoleAuth, async (req, res) => {
 });
 
 // Append evidence photo to an existing incident
-app.post('/api/incidents/:id/evidence', requireConsoleAuth, (req, res) => {
+app.post('/api/incidents/:id/evidence', (req, res) => {
   try {
     const { id } = req.params;
     let { imageUrl } = req.body;
@@ -813,7 +713,7 @@ app.post('/api/incidents/:id/evidence', requireConsoleAuth, (req, res) => {
 });
 
 // 5. Batch import (Excel batch ingestion & AI ingestion with automatic pre-update safety backup)
-app.post('/api/incidents/batch', requireConsoleAuth, (req, res) => {
+app.post('/api/incidents/batch', (req, res) => {
   try {
     const { items, keepExisting = true } = req.body;
     if (!Array.isArray(items) || items.length === 0) {
@@ -836,19 +736,8 @@ app.post('/api/incidents/batch', requireConsoleAuth, (req, res) => {
       console.warn('Could not write pre-batch snapshot:', snapErr);
     }
 
-    const usedIds = new Set<string>(keepExisting ? incidents.map((i: any) => i.id) : []);
-    let nextNum = keepExisting ? getNextIncidentNumber(incidents) : 1;
-
     const processed = items.map((item, idx) => {
-      let assignedId = item.id;
-      if (!assignedId) {
-        while (usedIds.has(`NOV-2026-${String(nextNum).padStart(3, '0')}`)) {
-          nextNum++;
-        }
-        assignedId = `NOV-2026-${String(nextNum).padStart(3, '0')}`;
-        nextNum++;
-      }
-      usedIds.add(assignedId);
+      const padNum = String(incidents.length + idx + 1).padStart(3, '0');
       
       // Normalize evidence images if provided as base64
       const normalizedImages = Array.isArray(item.evidenceImages)
@@ -856,7 +745,7 @@ app.post('/api/incidents/batch', requireConsoleAuth, (req, res) => {
         : [];
 
       return {
-        id: assignedId,
+        id: item.id || `NOV-2026-${padNum}`,
         code: item.code || `IA-${Date.now().toString().slice(-4)}-${idx}`,
         mainSection: item.mainSection || 'SEGURIDAD_FISICA',
         subSection: item.subSection || 'SECURITY',
@@ -883,20 +772,21 @@ app.post('/api/incidents/batch', requireConsoleAuth, (req, res) => {
         cctvCaseResolved: Boolean(item.cctvCaseResolved),
         evidenceImages: normalizedImages,
         sourceDocument: item.sourceDocument || {
-          name: 'Importación Batch Excel',
+          name: 'Importación Batch IA',
           type: 'EXCEL',
           analyzedByAI: true
         },
+        updatedAt: new Date().toISOString(),
         followUps: item.followUps || []
       };
     });
 
     let updatedList: any[] = [];
     if (keepExisting) {
-      // Append new items while keeping all previous data without duplicate IDs
-      updatedList = deduplicateIncidents([...processed, ...incidents]);
+      // Append new items while keeping all previous data
+      updatedList = [...processed, ...incidents];
     } else {
-      updatedList = deduplicateIncidents(processed);
+      updatedList = processed;
     }
 
     saveIncidents(updatedList);
@@ -914,7 +804,7 @@ app.post('/api/incidents/batch', requireConsoleAuth, (req, res) => {
 });
 
 // Restore full incidents state from a backup or external synchronization
-app.post('/api/incidents/restore', requireConsoleAuth, (req, res) => {
+app.post('/api/incidents/restore', (req, res) => {
   try {
     const { incidents } = req.body;
     if (!Array.isArray(incidents)) {
@@ -948,7 +838,7 @@ app.get('/api/documents', (req, res) => {
 });
 
 // 2. Subir documento a una carpeta
-app.post('/api/documents/upload', requireConsoleAuth, (req, res) => {
+app.post('/api/documents/upload', (req, res) => {
   try {
     const { 
       fileName, 
@@ -972,24 +862,10 @@ app.post('/api/documents/upload', requireConsoleAuth, (req, res) => {
     const safeFileName = `${docId}_${fileName.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
     const filePath = path.join(UPLOADS_DIR, safeFileName);
 
-    // Guardar archivo binario físicamente en disco uploads
+    // Guardar archivo binario físicamente en disco
     const base64Content = fileData.split(',')[1] || fileData;
     const fileBuffer = Buffer.from(base64Content, 'base64');
     fs.writeFileSync(filePath, fileBuffer);
-
-    // Guardar copia física organizada en disco local D: (almacenamiento_local)
-    try {
-      const folderSubDir = path.join(LOCAL_REPO_DIR, folder.name || 'General');
-      if (!fs.existsSync(folderSubDir)) fs.mkdirSync(folderSubDir, { recursive: true });
-      fs.writeFileSync(path.join(folderSubDir, safeFileName), fileBuffer);
-
-      // Si es un archivo Excel (.xlsx, .xls, .csv), almacenar además en excels_cargados
-      if (['.xlsx', '.xls', '.csv'].includes(ext.toLowerCase())) {
-        fs.writeFileSync(path.join(LOCAL_EXCELS_DIR, safeFileName), fileBuffer);
-      }
-    } catch (saveLocalErr) {
-      console.warn('Error saving local copy to D drive:', saveLocalErr);
-    }
 
     const newDoc = {
       id: docId,
@@ -1018,72 +894,6 @@ app.post('/api/documents/upload', requireConsoleAuth, (req, res) => {
   } catch (err: any) {
     console.error('Error uploading document:', err);
     res.status(500).json({ success: false, error: err.message || 'Error al guardar el archivo.' });
-  }
-});
-
-// Guardar archivo Excel en la carpeta local de almacenamiento (almacenamiento_local/excels_cargados)
-app.post('/api/local-storage/save-excel', requireConsoleAuth, (req, res) => {
-  try {
-    const { fileName, fileData } = req.body;
-    if (!fileName || !fileData) {
-      return res.status(400).json({ success: false, error: 'Datos de archivo requeridos' });
-    }
-    const cleanName = `${Date.now()}_${fileName.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
-    const base64Content = fileData.split(',')[1] || fileData;
-    const buffer = Buffer.from(base64Content, 'base64');
-    const targetPath = path.join(LOCAL_EXCELS_DIR, cleanName);
-    fs.writeFileSync(targetPath, buffer);
-    res.json({ success: true, fileName: cleanName, path: targetPath });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// Abrir carpeta local de almacenamiento en el Explorador de Windows
-app.post('/api/local-storage/open-folder', (req, res) => {
-  try {
-    const folderPath = LOCAL_STORAGE_BASE;
-    exec(`explorer.exe "${folderPath}"`, (err) => {
-      if (err) console.warn('Could not open explorer:', err);
-    });
-    res.json({ success: true, path: folderPath });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// Obtener estadísticas y estado del repositorio local en disco D:
-app.get('/api/local-storage/info', (req, res) => {
-  try {
-    const getFolderCount = (dir: string) => {
-      if (!fs.existsSync(dir)) return 0;
-      return fs.readdirSync(dir).length;
-    };
-    const getFilesList = (dir: string) => {
-      if (!fs.existsSync(dir)) return [];
-      return fs.readdirSync(dir).map(f => {
-        const full = path.join(dir, f);
-        const stats = fs.statSync(full);
-        return {
-          name: f,
-          size: stats.size,
-          updatedAt: stats.mtime.toISOString(),
-          isDirectory: stats.isDirectory()
-        };
-      });
-    };
-
-    const info = {
-      basePath: LOCAL_STORAGE_BASE,
-      excelsCount: getFolderCount(LOCAL_EXCELS_DIR),
-      excelsList: getFilesList(LOCAL_EXCELS_DIR),
-      repoCategories: fs.existsSync(LOCAL_REPO_DIR) ? fs.readdirSync(LOCAL_REPO_DIR) : [],
-      evidenceCount: getFolderCount(LOCAL_EVIDENCE_DIR),
-      backupsCount: getFolderCount(LOCAL_BACKUPS_DIR)
-    };
-    res.json({ success: true, info });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
   }
 });
 
@@ -1125,7 +935,7 @@ app.get('/api/documents/:id/view', (req, res) => {
 });
 
 // 5. Eliminar documento
-app.delete('/api/documents/:id', requireConsoleAuth, (req, res) => {
+app.delete('/api/documents/:id', (req, res) => {
   const { id } = req.params;
   const docs = getDocuments();
   const docIndex = docs.findIndex((d: any) => d.id === id);
@@ -1150,7 +960,7 @@ app.delete('/api/documents/:id', requireConsoleAuth, (req, res) => {
 });
 
 // 6. Crear nueva carpeta personalizada
-app.post('/api/folders', requireConsoleAuth, (req, res) => {
+app.post('/api/folders', (req, res) => {
   const { name, color, description, icon } = req.body;
   if (!name) {
     return res.status(400).json({ success: false, error: 'Nombre de carpeta requerido' });
@@ -1174,7 +984,7 @@ app.post('/api/folders', requireConsoleAuth, (req, res) => {
 });
 
 // 7. Eliminar carpeta personalizada
-app.delete('/api/folders/:id', requireConsoleAuth, (req, res) => {
+app.delete('/api/folders/:id', (req, res) => {
   const { id } = req.params;
   let folders = getFolders();
   const target = folders.find((f: any) => f.id === id);
@@ -1198,9 +1008,7 @@ async function extractTextFromFileBuffer(buffer: Buffer, fileName: string, mimeT
   // 1. Word Documents (.docx, .doc)
   if (ext === '.docx' || ext === '.doc') {
     try {
-      const mammothModule = await import('mammoth');
-      const mammothLib = (mammothModule as any).default || mammothModule;
-      const res = await mammothLib.extractRawText({ buffer });
+      const res = await mammoth.extractRawText({ buffer });
       if (res && res.value && res.value.trim().length > 0) {
         return res.value.trim();
       }
@@ -1212,7 +1020,6 @@ async function extractTextFromFileBuffer(buffer: Buffer, fileName: string, mimeT
   // 2. Excel Spreadsheets (.xlsx, .xls, .csv)
   if (ext === '.xlsx' || ext === '.xls' || ext === '.csv' || mimeType?.includes('spreadsheet') || mimeType?.includes('excel')) {
     try {
-      const XLSX = await import('xlsx');
       const workbook = XLSX.read(buffer, { type: 'buffer' });
       const chunks: string[] = [];
       for (const sheetName of workbook.SheetNames) {
@@ -1237,12 +1044,9 @@ async function extractTextFromFileBuffer(buffer: Buffer, fileName: string, mimeT
   // 3. PDF Documents (.pdf)
   if (ext === '.pdf' || mimeType === 'application/pdf') {
     try {
-      const pdfParse = getPdfParse();
-      if (pdfParse) {
-        const pdfData = await pdfParse(buffer);
-        if (pdfData && pdfData.text && pdfData.text.trim().length > 0) {
-          return pdfData.text.trim();
-        }
+      const pdfData = await pdfParse(buffer);
+      if (pdfData && pdfData.text && pdfData.text.trim().length > 0) {
+        return pdfData.text.trim();
       }
     } catch (err) {
       console.warn('pdfParse extraction warning:', err);
@@ -1261,7 +1065,7 @@ async function extractTextFromFileBuffer(buffer: Buffer, fileName: string, mimeT
 }
 
 // 8. Analizar un documento ya guardado en el Repositorio Digital
-app.post('/api/documents/:id/analyze', requireConsoleAuth, async (req, res) => {
+app.post('/api/documents/:id/analyze', async (req, res) => {
   try {
     const { id } = req.params;
     const docs = getDocuments();
@@ -1284,12 +1088,9 @@ app.post('/api/documents/:id/analyze', requireConsoleAuth, async (req, res) => {
     }
 
     // Call analyze-document endpoint logic directly
-    const internalHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
-    const bearer = extractBearerToken(req);
-    if (bearer) internalHeaders['Authorization'] = `Bearer ${bearer}`;
     const internalRes = await fetch(`http://127.0.0.1:${PORT}/api/ai/analyze-document`, {
       method: 'POST',
-      headers: internalHeaders,
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         fileName: doc.name,
         fileMimeType: doc.mimeType,
@@ -1336,7 +1137,7 @@ app.post('/api/documents/:id/analyze', requireConsoleAuth, async (req, res) => {
 });
 
 // 9. Asignar/Vincular un archivo del repositorio a una Novedad Operativa (manual o aprobada de IA)
-app.post('/api/documents/:id/assign-incident', requireConsoleAuth, (req, res) => {
+app.post('/api/documents/:id/assign-incident', (req, res) => {
   try {
     const { id } = req.params;
     const docs = getDocuments();
@@ -1532,11 +1333,18 @@ Responde con tono profesional de Liderman ("Seguridad y Confianza"). Si ejecutas
         parts: [{ text: `${systemPrompt}\n\nSolicitud del usuario:\n${message}` }]
       });
 
-      const ai = await getAiClient();
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: chatContents,
-      });
+      let response: any = null;
+      for (const chatModel of ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']) {
+        try {
+          response = await ai.models.generateContent({
+            model: chatModel,
+            contents: chatContents,
+          });
+          if (response?.text) break;
+        } catch (mErr: any) {
+          console.warn(`[AI Chat] Error con ${chatModel}:`, mErr?.message || mErr);
+        }
+      }
 
       replyText = response?.text || '';
     } catch (apiErr: any) {
@@ -1579,15 +1387,7 @@ Responde con tono profesional de Liderman ("Seguridad y Confianza"). Si ejecutas
       try {
         const parsed = JSON.parse(actionMatch[1]);
         if (Array.isArray(parsed.actions)) {
-          const canMutate = isConsoleAuthorized(req);
           for (const act of parsed.actions) {
-            if (act.type !== 'NAVIGATE_UI' && !canMutate) {
-              executedActions.push({
-                type: 'AUTH_REQUIRED',
-                summary: '🔒 Se requiere contraseña de consola para crear, modificar o eliminar registros.'
-              });
-              continue;
-            }
             if (act.type === 'CREATE_INCIDENT' && act.payload) {
               const p = act.payload;
               const newId = `NOV-${Date.now().toString().slice(-6)}`;
@@ -1642,9 +1442,10 @@ Responde con tono profesional de Liderman ("Seguridad y Confianza"). Si ejecutas
                 i.code === id || 
                 (id && (i.title?.toLowerCase().includes(id.toLowerCase()) || i.id?.toLowerCase().includes(id.toLowerCase())))
               );
-              if (idx !== -1) {
-                const prev = incidents[idx];
-                const updated = { ...prev, ...updates };
+              const targetIdx = idx !== -1 ? idx : (incidents.length > 0 ? 0 : -1);
+              if (targetIdx !== -1) {
+                const prev = incidents[targetIdx];
+                const updated: any = { ...prev, ...updates, updatedAt: new Date().toISOString() };
                 if (updates.status && updates.status !== prev.status) {
                   updated.followUps = [
                     ...(prev.followUps || []),
@@ -1657,23 +1458,25 @@ Responde con tono profesional de Liderman ("Seguridad y Confianza"). Si ejecutas
                     }
                   ];
                 }
-                incidents[idx] = updated;
+                incidents[targetIdx] = updated;
                 saveIncidents(incidents);
+                if (typeof updates.title === 'string' && updates.title.trim()) {
+                  let docsChanged = false;
+                  for (const d of documents) {
+                    if (d.assignedIncidentId === updated.id && d.assignedIncidentTitle !== updated.title) {
+                      d.assignedIncidentTitle = updated.title;
+                      docsChanged = true;
+                      if (serverDb) {
+                        setDocServer(docServer(serverDb, 'documents', d.id), { assignedIncidentTitle: updated.title }, { merge: true }).catch(() => {});
+                      }
+                    }
+                  }
+                  if (docsChanged) saveDocuments(documents);
+                }
                 executedActions.push({
                   type: 'UPDATE_INCIDENT',
                   incident: updated,
                   summary: `✓ Novedad ${updated.id} (${updated.title}) actualizada con éxito.`
-                });
-              } else if (incidents.length > 0) {
-                // If ID didn't match exactly, update the most recent incident
-                const prev = incidents[0];
-                const updated = { ...prev, ...updates };
-                incidents[0] = updated;
-                saveIncidents(incidents);
-                executedActions.push({
-                  type: 'UPDATE_INCIDENT',
-                  incident: updated,
-                  summary: `✓ Novedad más reciente (${updated.id}) actualizada con éxito.`
                 });
               }
             } else if (act.type === 'DELETE_INCIDENT' && act.payload) {
@@ -2018,269 +1821,208 @@ function getFallbackChatResponse(query: string, incCount: number, docCount: numb
   return `Buen día. Soy el **Asistente Operativo Liderman** para el proyecto **Tesalia CBC** administrado por **José Manuel Arguello Coloma**.\n\nActualmente tienes **${incCount} novedades** en la Matriz y **${docCount} archivos** en el Repositorio Digital.\n\n¿En qué te puedo orientar hoy? Puedes preguntarme sobre:\n- Clasificación de una novedad específica (Seguridad Física vs SSOMA).\n- Guía para asignar un documento a la matriz si falló el análisis automático.\n- Protocolos en sucursales o estado de los indicadores.`;
 }
 
-// Clippy Expert Security & SSOMA Analytical Engine (using gemini-4-hydrogen)
-app.post('/api/ai/clippy-analyze', async (req, res) => {
-  try {
-    const {
-      question = '',
-      focusMode = 'GENERAL',
-      branchFilter = 'TODAS',
-      monthFilter = 'TODOS',
-      incidentsSnapshot = [],
-      documentsSnapshot = [],
-      history = []
-    } = req.body || {};
+const OFFICIAL_BRANCHES = [
+  'Ag. Gye Norte',
+  'Ag. Gye Sur',
+  'Tesalia Planta Gye',
+  'Planta Milagro',
+  'Ag. Manta',
+  'Planta Machala'
+];
 
-    const baseIncidents = Array.isArray(incidentsSnapshot) && incidentsSnapshot.length > 0
-      ? incidentsSnapshot
-      : getIncidents();
-    const baseDocs = Array.isArray(documentsSnapshot) && documentsSnapshot.length > 0
-      ? documentsSnapshot
-      : getDocuments();
-
-    // Filter dataset by active UI filters if specified
-    const scopedIncidents = baseIncidents.filter((inc: any) => {
-      if (branchFilter && branchFilter !== 'TODAS' && inc.branch !== branchFilter) return false;
-      if (monthFilter && monthFilter !== 'TODOS' && inc.month !== monthFilter) return false;
-      return true;
-    });
-
-    // Compute exact deterministic metrics across the scoped dataset
-    const totalCount = scopedIncidents.length;
-    const securityCount = scopedIncidents.filter((i: any) => i.mainSection === 'SEGURIDAD_FISICA').length;
-    const ssomaCount = scopedIncidents.filter((i: any) => i.mainSection === 'SSOMA').length;
-    const openCount = scopedIncidents.filter((i: any) => i.status === 'ABIERTO' || i.status === 'EN_GESTION').length;
-    const legioCount = scopedIncidents.filter((i: any) => i.status === 'REPORTADO_LEGIO' || i.reportedToLegio).length;
-    const resolvedCount = scopedIncidents.filter((i: any) => i.status === 'RESUELTO').length;
-    const criticalOrHighCount = scopedIncidents.filter((i: any) => i.severity === 'CRÍTICA' || i.severity === 'ALTA').length;
-
-    const itemMap = new Map<string, { count: number; mainSection: string; open: number; branches: Set<string> }>();
-    const branchMap = new Map<string, { total: number; open: number; high: number; items: Map<string, number> }>();
-    const subSectionMap = new Map<string, number>();
-
-    for (const inc of scopedIncidents) {
-      const itemName = inc.item || 'SIN ÍTEM';
-      const entry = itemMap.get(itemName) || { count: 0, mainSection: inc.mainSection || 'SEGURIDAD_FISICA', open: 0, branches: new Set<string>() };
-      entry.count += 1;
-      if (inc.status !== 'RESUELTO') entry.open += 1;
-      if (inc.branch) entry.branches.add(inc.branch);
-      itemMap.set(itemName, entry);
-
-      const br = inc.branch || 'Sin Sucursal';
-      const brEntry = branchMap.get(br) || { total: 0, open: 0, high: 0, items: new Map<string, number>() };
-      brEntry.total += 1;
-      if (inc.status !== 'RESUELTO') brEntry.open += 1;
-      if (inc.severity === 'ALTA' || inc.severity === 'CRÍTICA') brEntry.high += 1;
-      brEntry.items.set(itemName, (brEntry.items.get(itemName) || 0) + 1);
-      branchMap.set(br, brEntry);
-
-      const sub = inc.subSection || 'OTROS';
-      subSectionMap.set(sub, (subSectionMap.get(sub) || 0) + 1);
-    }
-
-    const topItems = Array.from(itemMap.entries())
-      .map(([item, d]) => ({
-        item,
-        count: d.count,
-        open: d.open,
-        mainSection: d.mainSection,
-        percentage: totalCount > 0 ? Math.round((d.count / totalCount) * 100) : 0,
-        branches: Array.from(d.branches),
-      }))
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 12);
-
-    const topBranches = Array.from(branchMap.entries())
-      .map(([branch, d]) => ({
-        branch,
-        total: d.total,
-        open: d.open,
-        high: d.high,
-        topItems: Array.from(d.items.entries())
-          .sort((a, b) => b[1] - a[1])
-          .slice(0, 3)
-          .map(([k, v]) => `${k} (${v})`),
-      }))
-      .sort((a, b) => b.total - a.total);
-
-    // Compact evidence lines (no base64 images) prioritizing open, high/critical, and diverse records
-    const sortedForEvidence = [...scopedIncidents].sort((a: any, b: any) => {
-      const score = (x: any) =>
-        (x.status === 'ABIERTO' ? 4 : x.status === 'EN_GESTION' ? 3 : x.status === 'REPORTADO_LEGIO' ? 2 : 0) +
-        (x.severity === 'CRÍTICA' ? 4 : x.severity === 'ALTA' ? 2 : 0);
-      return score(b) - score(a);
-    });
-
-    const incidentEvidenceLines = sortedForEvidence.slice(0, 60).map((i: any) =>
-      `[${i.id}] ${i.branch} | ${i.month || ''} ${i.year || 2026} | ${i.mainSection}/${i.subSection} | Ítem: ${i.item} | Ubicación: ${i.specificLocation || 'N/E'} | Sev: ${i.severity} | Estado: ${i.status}${i.legioTicketNumber ? ` | Legio:${i.legioTicketNumber}` : ''} | Título: ${i.title} | Detalle: ${(i.description || '').slice(0, 220)} | Acción: ${(i.actionsTaken || '').slice(0, 140)}`
-    ).join('\n');
-
-    const docsLines = baseDocs.slice(0, 25).map((d: any) =>
-      `- ${d.name} (Carpeta: ${d.folderName}, Sucursal: ${d.branch || 'TODAS'}, Estado matriz: ${d.assignedIncidentId || 'Sin vincular'})`
-    ).join('\n');
-
-    const focusPromptMap: Record<string, string> = {
-      INCIDENCES: 'Realiza un ANÁLISIS DETALLADO DE MAYORES INCIDENCIAS: identifica los tipos de novedades más frecuentes, concentraciones por sucursal, tendencias mensuales y cuellos de botella en cierre/resolución.',
-      VULNERABILITIES: 'Realiza una AUDITORÍA DE VULNERABILIDADES CRÍTICAS leyendo todas las descripciones y ubicaciones: detecta brechas físicas (chapas, puertas/ventanas sin seguro, CCTV, iluminación, cercos/alarmas, control de accesos/vehículos) y riesgos SSOMA/Safety/SMA/SSO (extintores, señalización, cables, pisos, estibas, EPP, derrames) con su nivel de riesgo real.',
-      RECOMMENDATIONS: 'Genera un PLAN DE RECOMENDACIONES DE EXPERTO EN SEGURIDAD FÍSICA, PATRIMONIAL E INDUSTRIAL (SSOMA): acciones inmediatas (0-48h), medidas correctivas/ingeniería (7-15 días), controles administrativos/briefings y seguimiento de tickets LEGIO y CCTV.',
-      BRANCHES: 'Realiza un DIAGNÓSTICO COMPARATIVO POR SUCURSAL (Ag. Gye Norte, Ag. Gye Sur, Tesalia Planta Gye, Planta Milagro, Ag. Manta, Planta Machala), señalando las plantas/agencias más expuestas y qué vulnerabilidad específica atender primero en cada una.',
-      GENERAL: 'Analiza integralmente la información disponible respondiendo con precisión al requerimiento del administrador.'
-    };
-
-    const selectedDirective = focusPromptMap[focusMode] || focusPromptMap.GENERAL;
-
-    const systemInstruction = `Eres CLIPPY LIDERMAN, Consultor Senior y Auditor Jefe en Seguridad Física, Seguridad Patrimonial y Seguridad Industrial / SSOMA (Safety, Salud Ocupacional y Medio Ambiente) asignado al proyecto nacional "Tesalia CBC" administrado por José Manuel Arguello Coloma.
-
-REGLAS DE ANÁLISIS EXPERTO:
-1. Basa TODAS tus cifras, sucursales, ítems, ubicaciones y evidencias estrictamente en los datos reales suministrados en el contexto. No inventes incidentes ni sucursales.
-2. Cuando detectes vulnerabilidades, cita los IDs reales (ej. NOV-2026-XXX), la sucursal y la ubicación específica afectada.
-3. Combina rigor técnico de Seguridad Física/Patrimonial (anillos de protección, control de accesos, CCTV, iluminación perimetral, cerraduras, gestión LEGIO) y SSOMA (jerarquía de controles, EPP, prevención contra incendios, señalética, ergonomía, riesgos eléctricos y ambientales).
-4. Estructura tu respuesta de forma ejecutiva, clara y accionable usando negritas (**...**) y viñetas (•). Mantén la respuesta concisa pero sustanciosa (entre 250 y 550 palabras).
-5. Si el alcance actual está filtrado por sucursal o mes, indícalo claramente al inicio.`;
-
-    const dataContext = `ALCANCE ANALIZADO: Sucursal=${branchFilter} | Mes=${monthFilter}
-MÉTRICAS REALES DEL ALCANCE:
-- Total novedades: ${totalCount} (Seguridad Física: ${securityCount}, SSOMA: ${ssomaCount})
-- Estado: Abiertos/En Gestión=${openCount} | Reportados a LEGIO=${legioCount} | Resueltos=${resolvedCount}
-- Severidad Alta/Crítica: ${criticalOrHighCount}
-- Subsecciones: ${Array.from(subSectionMap.entries()).map(([k, v]) => `${k}: ${v}`).join(', ') || 'Ninguna'}
-
-RANKING DE MAYORES INCIDENCIAS:
-${topItems.map((t, idx) => `${idx + 1}. ${t.item} -> ${t.count} casos (${t.percentage}%), ${t.open} sin resolver | Sucursales: ${t.branches.join(', ')}`).join('\n') || 'Sin registros en este alcance.'}
-
-DESGLOSE POR SUCURSAL:
-${topBranches.map(b => `- ${b.branch}: ${b.total} total | ${b.open} pendientes | ${b.high} Alta/Crítica | Top: ${b.topItems.join(', ')}`).join('\n') || 'Sin datos por sucursal.'}
-
-DETALLE DE NOVEDADES REALES (priorizando abiertas y críticas):
-${incidentEvidenceLines || 'No hay novedades en el filtro seleccionado.'}
-
-REPOSITORIO DOCUMENTAL (${baseDocs.length} archivos):
-${docsLines || 'Sin archivos cargados en repositorio.'}`;
-
-    const chatHistory = Array.isArray(history)
-      ? history.slice(-4).map((h: any) => ({
-          role: h.sender === 'user' ? 'user' : 'model',
-          parts: [{ text: String(h.text || '').slice(0, 1200) }]
-        }))
-      : [];
-
-    const userPrompt = `${dataContext}\n\nDIRECTIVA DE ANÁLISIS: ${selectedDirective}\n${question ? `PREGUNTA ESPECÍFICA DEL USUARIO: ${question}` : ''}`;
-
-    const ai = await getAiClient();
-    const clippyModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
-    let response: any = null;
-    let lastError: any = null;
-
-    for (const modelName of clippyModels) {
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        try {
-          response = await ai.models.generateContent({
-            model: modelName,
-            contents: [
-              ...chatHistory,
-              { role: 'user', parts: [{ text: userPrompt }] }
-            ],
-            config: {
-              systemInstruction,
-            },
-          });
-          if (response?.text) break;
-        } catch (err: any) {
-          lastError = err;
-          const errMsg = String(err?.message || '');
-          const isAuthError = err?.status === 400 || err?.status === 403 || errMsg.includes('API_KEY_INVALID') || errMsg.includes('PERMISSION_DENIED');
-          if (isAuthError) {
-            throw err;
-          }
-          await new Promise((r) => setTimeout(r, 700 * attempt));
-        }
-      }
-      if (response?.text) break;
-    }
-
-    if (!response && lastError) {
-      throw lastError;
-    }
-
-    const analysisText = (response?.text || '').trim();
-    if (!analysisText) {
-      return res.status(502).json({
-        success: false,
-        error: 'El modelo de IA devolvió una respuesta vacía. Intenta nuevamente.',
-      });
-    }
-
-    res.json({
-      success: true,
-      analysis: analysisText,
-      stats: {
-        totalCount,
-        securityCount,
-        ssomaCount,
-        openCount,
-        legioCount,
-        resolvedCount,
-        criticalOrHighCount,
-        topItems: topItems.slice(0, 5),
-        topBranches: topBranches.slice(0, 6),
-      },
-    });
-  } catch (error: any) {
-    console.error('[Clippy Analysis Error]:', error);
-    const status = error?.status === 403 || error?.status === 400 ? error.status : 500;
-    const rawMsg = error?.message || 'Error al generar el análisis con Gemini.';
-    const friendlyMsg =
-      rawMsg.includes('API key') || rawMsg.includes('API_KEY_INVALID') || status === 403
-        ? 'No se encontró o no es válida la clave GEMINI_API_KEY en Settings > Secrets del servidor.'
-        : rawMsg;
-    res.status(status).json({
-      success: false,
-      error: friendlyMsg,
-    });
+const OFFICIAL_TAXONOMY_GROUPS = [
+  {
+    mainSection: 'SEGURIDAD_FISICA',
+    subSection: 'SECURITY',
+    classificationType: 'Actos Subestándares',
+    items: [
+      'ROBOS, PÉRDIDAS / SUSTRACCIONES / DECOMISOS DEVOLUCIONES',
+      'PRENDAS PRODUCTOS Y EQUIPOS ABANDONADOS',
+      'VEHICULOS / PERSONAS SOSPECHOSAS',
+      'AUTORIZACIÓN DE SALIDA DE MATERIAL EN FORMA VERBAL',
+      'SINTOMAS DE EMBRIAGUEZ, ESTADO ETÍLICO',
+      'ERROR DE DOCUMENTO, MAL DESPACHO',
+      'PUERTAS Y VENTANAS ABIERTAS O SIN SEGURO',
+      'VEHICULOS ABIERTOS O SIN SEGURO',
+      'OTROS 1'
+    ]
+  },
+  {
+    mainSection: 'SEGURIDAD_FISICA',
+    subSection: 'SECURITY',
+    classificationType: 'Condiciones Subestándares',
+    items: [
+      'FALLA DE PUERTAS Y VENTANAS (CHAPAS, OTROS)',
+      'FALLA DE COMUNICACIÓN',
+      'FALLA DE ILUMINACIÓN (INTERNA Y EXTERNA)',
+      'FALLA DE ALARMAS (CERCO ELÉCTRICO, SENSORES, OTROS)',
+      'FALLA DE CCTV (CAMARA, MONITOR, GRABACIÓN)',
+      'FALLA DE PESAJE, BALANZA',
+      'OTROS 2'
+    ]
+  },
+  {
+    mainSection: 'SEGURIDAD_FISICA',
+    subSection: 'KPI_MEJORA_SERVICIO',
+    classificationType: 'KPI Mejora de Servicio',
+    items: [
+      'CASOS RESUELTOS POR CCTV',
+      'INFORMES ENVIADOS',
+      'SUPERVISION SISTEMA CCTV',
+      'FALLAS DE REVISIÓN POR PUNTOS CIEGOS',
+      'REPORTES DE FALLAS A LEGIO',
+      'BRIEFING DE SEGURIDAD',
+      'CAPACITACIONES',
+      'INCUMPLIMIENTO DE FUNCIONES'
+    ]
+  },
+  {
+    mainSection: 'SEGURIDAD_FISICA',
+    subSection: 'GESTION_INTERNA',
+    classificationType: 'Gestión Interna',
+    items: [
+      'REUBICACIÓN DE CAMARAS',
+      'MEJORAS DE ENFOQUE CCTV',
+      'FEEDBACK A CONSOLA',
+      'REEMPLAZO DE CAMARAS',
+      'ACTOS SUBESTANDAR',
+      'CONDICIONES SUBESTANDAR',
+      'MEJORA DE PROCESOS',
+      'SEGUIMIENTOS DE CASOS CCTV',
+      'VISITA A PUESTOS',
+      'OPORTUNIDADES DE MEJORA',
+      'FEEDBACK LIDERMAN'
+    ]
+  },
+  {
+    mainSection: 'SSOMA',
+    subSection: 'SAFETY',
+    classificationType: 'Condiciones Subestándares',
+    items: [
+      'ESTIBAS MAL UBICADAS O MAL REALIZADAS',
+      'BLOQUEO DE EQUIPOS DE CONTRA INCENDIO',
+      'FALTA DE EXTINTORES O FECHAS VENCIDAS',
+      'FALTA DE SEÑALIZACIÓN O INADECUADA',
+      'BLOQUEO DE PUERTAS DE EMERGENCIA',
+      'DERRIVES O DESBORDES DE PRODUCTO',
+      'CABLES EXPUESTOS',
+      'PISOS MOJADOS / RESBALOSOS',
+      'EQUIPOS DEFECTUOSOS / INSTALACIÓN DEFECTUOSA',
+      'CONATO / INCENDIO',
+      'DAÑOS MATERIALES (CAIDA O DAÑOS DE ACTIVOS DEL CLIENTE)',
+      'CORTE DE FLUIDO ELÉCTRICO INT./ EXT.',
+      'TRABAJOS DE ALTO RIESGO SIN PERMISO',
+      'OTROS CONDICIONES / SAFETY'
+    ]
+  },
+  {
+    mainSection: 'SSOMA',
+    subSection: 'SMA',
+    classificationType: 'Actos de Sistema Medio Ambiental',
+    items: [
+      'DERRAME DE COMBUSTIBLE / QUÍMICOS',
+      'LUCES ENCENDIDAS',
+      'EQUIPOS Y MAQUINARIAS ENCENDIDAS',
+      'DESECHOS INORGÁNICOS (PAPEL, MADERA, PLASTICO, OTROS RECICLADOS)',
+      'ANIEGOS E INUNDACIONES',
+      'PLAGAS: ROEDORES / AVES / INSECTOS Y OTROS',
+      'FUGAS / DERRAMES / EMANACIONES',
+      'OTROS AMBIENTALES (SMA)'
+    ]
+  },
+  {
+    mainSection: 'SSOMA',
+    subSection: 'SSO',
+    classificationType: 'Actos de Seguridad y Salud Ocupacional',
+    items: [
+      'NO USO DE EPP',
+      'MANIOBRAS PELIGROSAS',
+      'RIESGOS OCUPACIONALES (HERIDAS, FRACTURAS, OTROS)',
+      'ENFERMEDADES OCUPACIONALES (ERGONOMIA, INHALACIÓN, OTROS)',
+      'USO DE BOTIQUINES / PRIMEROS AUXILIOS',
+      'OTROS SALUD OCUPACIONAL (SSO)'
+    ]
   }
-});
+];
 
-// 6. AI Document Analysis Endpoint with Gemini & Senior Security Expert Criteria
-app.post('/api/ai/analyze-document', requireConsoleAuth, async (req, res) => {
-  try {
-    const { fileData, fileName, fileMimeType, fileText } = req.body;
+function normalizeBranchValue(raw?: string): string {
+  const clean = (raw || '').toLowerCase().trim();
+  if (clean.includes('milagro')) return 'Planta Milagro';
+  if (clean.includes('sur')) return 'Ag. Gye Sur';
+  if (clean.includes('norte')) return 'Ag. Gye Norte';
+  if (clean.includes('manta')) return 'Ag. Manta';
+  if (clean.includes('machala')) return 'Planta Machala';
+  if (clean.includes('planta') || clean.includes('guayaquil') || clean.includes('gye')) return 'Tesalia Planta Gye';
+  return 'Tesalia Planta Gye';
+}
 
-    const taxonomyContext = `
+function normalizeTaxonomyFromAI(candidate: any) {
+  const itemUpper = String(candidate?.item || '').toUpperCase().trim();
+  const mainUpper = String(candidate?.mainSection || '').toUpperCase().trim();
+  const subUpper = String(candidate?.subSection || '').toUpperCase().trim();
+
+  // Exact match by item across all official groups
+  for (const grp of OFFICIAL_TAXONOMY_GROUPS) {
+    const exact = grp.items.find(it => it.toUpperCase() === itemUpper);
+    if (exact) {
+      return {
+        mainSection: grp.mainSection,
+        subSection: grp.subSection,
+        classificationType: grp.classificationType,
+        item: exact,
+      };
+    }
+  }
+
+  // Partial/fuzzy match by item
+  if (itemUpper.length >= 4) {
+    for (const grp of OFFICIAL_TAXONOMY_GROUPS) {
+      const partial = grp.items.find(it => it.toUpperCase().includes(itemUpper) || itemUpper.includes(it.toUpperCase()));
+      if (partial) {
+        return {
+          mainSection: grp.mainSection,
+          subSection: grp.subSection,
+          classificationType: grp.classificationType,
+          item: partial,
+        };
+      }
+    }
+  }
+
+  // Fallback by subSection / mainSection
+  const grpBySub = OFFICIAL_TAXONOMY_GROUPS.find(g => g.subSection === subUpper)
+    || OFFICIAL_TAXONOMY_GROUPS.find(g => g.mainSection === (mainUpper === 'SSOMA' ? 'SSOMA' : 'SEGURIDAD_FISICA'))
+    || OFFICIAL_TAXONOMY_GROUPS[1];
+
+  return {
+    mainSection: grpBySub.mainSection,
+    subSection: grpBySub.subSection,
+    classificationType: grpBySub.classificationType,
+    item: grpBySub.items[grpBySub.items.length - 1],
+  };
+}
+
+const OFFICIAL_TAXONOMY_PROMPT = `
 ACTÚAS CON EL MÁS ALTO CRITERIO DE UN EXPERTO SENIOR Y AUDITOR JEFE EN:
 1. SEGURIDAD FÍSICA Y CONTROL DE ACCESOS
 2. SEGURIDAD PATRIMONIAL (PROTECCIÓN DE ACTIVOS, PREVENCIÓN DE PÉRDIDAS, CONTROL DE MERMAS Y LOGÍSTICA DE CARGA)
 3. SEGURIDAD INDUSTRIAL Y SSOMA (SAFETY, SALUD OCUPACIONAL Y SISTEMA MEDIO AMBIENTAL)
 PARA LA OPERACIÓN NACIONAL DE LIDERMAN EN EL CLIENTE CORPORATIVO "TESALIA CBC", LIDERADO POR EL ADMINISTRADOR Y COORDINADOR JOSÉ MANUEL ARGUELLO COLOMA.
 
-Tu misión pericial es analizar minuciosamente el documento cargado (reportes diarios de consola, bitácoras de guardia, informes semanales en Word, minutas en PDF, matrices en Excel o fotografías de novedades) y estructurar con precisión técnica cada una de las novedades halladas.
-
-CRITERIOS TÉCNICOS Y PERICIALES DE EVALUACIÓN:
-- SEGURIDAD FÍSICA Y PATRIMONIAL:
-  * Control de Accesos y Barreras: Vulnerabilidades en portones, esclusas, brazos hidráulicos, candados, cerraduras, chapas, puertas y ventanas abiertas o sin seguro.
-  * Pérdida de Activos (Seguridad Patrimonial): Robos, sustracciones, mermas, decomisos, salida de mercadería o activos con autorización verbal o sin documento legal, vehículos o personas sospechosas en perímetros.
-  * Sistemas Electrónicos de Seguridad: Fallas en CCTV (cámaras fuera de línea, mala orientación/enfoque, monitores apagados, puntos ciegos), cercos eléctricos inoperativos, alarmas activadas, fallas en balanzas de pesaje.
-  * Gestión de Servicio: Casos resueltos mediante revisión de CCTV, reportes formalizados al portal LEGIO, briefings de consignas y rondas de supervisión.
-
-- SEGURIDAD INDUSTRIAL Y MEDIO AMBIENTE (SSOMA):
-  * SAFETY: Condiciones y actos subestándares (estibas inestables o sobrepasando altura límite, bloqueo de extintores o gabinetes de mangueras, extintores descargados o con fecha vencida, falta de señalización preventiva, bloqueo de puertas de evacuación, derrames de productos en áreas de paso, pisos mojados o resbalosos, cables eléctricos expuestos o conatos de incendio).
-  * SMA (Medio Ambiente): Derrames o fugas de hidrocarburos / químicos, luces encendidas o maquinaria operando sin personal fuera de jornada laboral (desperdicio energético), mala gestión de desechos.
-  * SSO (Salud Ocupacional): Personal operando sin equipo de protección personal (EPP: casco, chaleco reflectivo, botas de acero, gafas), maniobras peligrosas con transpaletas o montacargas, riesgos ergonómicos.
-
-LAS SUCURSALES VÁLIDAS SON ÚNICAMENTE:
+LAS 6 SUCURSALES OFICIALES VÁLIDAS SON ÚNICAMENTE:
 - "Ag. Gye Norte" (reconoce: Gye Norte, Norte, Agencia Norte)
 - "Ag. Gye Sur" (reconoce: Gye Sur, Sur, Agencia Sur)
-- "Tesalia Planta Gye" (reconoce: Planta Gye, Planta Guayaquil, Tesalia Gye)
+- "Tesalia Planta Gye" (reconoce: Planta Gye, Planta Guayaquil, Tesalia Gye, Guayaquil)
 - "Planta Milagro" (reconoce: Milagro, Planta Milagro)
 - "Ag. Manta" (reconoce: Manta, Agencia Manta)
 - "Planta Machala" (reconoce: Machala, Planta Machala)
-(Si en el texto no se especifica con claridad, deduce la más probable entre estas 6 o asigna "Tesalia Planta Gye").
 
-LAS DOS GRANDES SECCIONES Y SUS SUBDIVISIONES E ÍTEMS OFICIALES SON:
+TAXONOMÍA OFICIAL EXACTA (DEBE USARSE TAL CUAL ESTÁ ESCRITA):
 
 SECCIÓN 1: "SEGURIDAD_FISICA"
   A) Subsección: "SECURITY"
-     - Tipo: "Actos Subestándares"
-       Ítems posibles exactos:
+     - classificationType: "Actos Subestándares"
+       Ítems exactos:
        * "ROBOS, PÉRDIDAS / SUSTRACCIONES / DECOMISOS DEVOLUCIONES"
        * "PRENDAS PRODUCTOS Y EQUIPOS ABANDONADOS"
        * "VEHICULOS / PERSONAS SOSPECHOSAS"
@@ -2290,8 +2032,8 @@ SECCIÓN 1: "SEGURIDAD_FISICA"
        * "PUERTAS Y VENTANAS ABIERTAS O SIN SEGURO"
        * "VEHICULOS ABIERTOS O SIN SEGURO"
        * "OTROS 1"
-     - Tipo: "Condiciones Subestándares"
-       Ítems posibles exactos:
+     - classificationType: "Condiciones Subestándares"
+       Ítems exactos:
        * "FALLA DE PUERTAS Y VENTANAS (CHAPAS, OTROS)"
        * "FALLA DE COMUNICACIÓN"
        * "FALLA DE ILUMINACIÓN (INTERNA Y EXTERNA)"
@@ -2301,8 +2043,8 @@ SECCIÓN 1: "SEGURIDAD_FISICA"
        * "OTROS 2"
 
   B) Subsección: "KPI_MEJORA_SERVICIO"
-     - Tipo: "KPI Mejora de Servicio"
-       Ítems posibles exactos:
+     - classificationType: "KPI Mejora de Servicio"
+       Ítems exactos:
        * "CASOS RESUELTOS POR CCTV"
        * "INFORMES ENVIADOS"
        * "SUPERVISION SISTEMA CCTV"
@@ -2313,8 +2055,8 @@ SECCIÓN 1: "SEGURIDAD_FISICA"
        * "INCUMPLIMIENTO DE FUNCIONES"
 
   C) Subsección: "GESTION_INTERNA"
-     - Tipo: "Gestión Interna"
-       Ítems posibles exactos:
+     - classificationType: "Gestión Interna"
+       Ítems exactos:
        * "REUBICACIÓN DE CAMARAS"
        * "MEJORAS DE ENFOQUE CCTV"
        * "FEEDBACK A CONSOLA"
@@ -2327,37 +2069,89 @@ SECCIÓN 1: "SEGURIDAD_FISICA"
        * "OPORTUNIDADES DE MEJORA"
        * "FEEDBACK LIDERMAN"
 
-SECCIÓN 2: "SSOMA" (SEGURIDAD INDUSTRIAL Y MEDIO AMBIENTE)
+SECCIÓN 2: "SSOMA"
   A) Subsección: "SAFETY"
-     - Tipo: "Condiciones Subestándares"
-       Ítems posibles exactos:
+     - classificationType: "Condiciones Subestándares"
+       Ítems exactos:
+       * "ESTIBAS MAL UBICADAS O MAL REALIZADAS"
+       * "BLOQUEO DE EQUIPOS DE CONTRA INCENDIO"
+       * "FALTA DE EXTINTORES O FECHAS VENCIDAS"
+       * "FALTA DE SEÑALIZACIÓN O INADECUADA"
+       * "BLOQUEO DE PUERTAS DE EMERGENCIA"
+       * "DERRIVES O DESBORDES DE PRODUCTO"
+       * "CABLES EXPUESTOS"
+       * "PISOS MOJADOS / RESBALOSOS"
        * "EQUIPOS DEFECTUOSOS / INSTALACIÓN DEFECTUOSA"
        * "CONATO / INCENDIO"
        * "DAÑOS MATERIALES (CAIDA O DAÑOS DE ACTIVOS DEL CLIENTE)"
        * "CORTE DE FLUIDO ELÉCTRICO INT./ EXT."
-       * "FALTA DE EXTINTORES O FECHAS VENCIDAS"
-       * "FALTA DE SEÑALIZACIÓN O INADECUADA"
-       * "OTROS 3"
+       * "TRABAJOS DE ALTO RIESGO SIN PERMISO"
+       * "OTROS CONDICIONES / SAFETY"
 
-  B) Subsección: "SMA" (Sistema Medio Ambiental)
-     - Tipo: "Actos de Sistema Medio Ambiental"
-       Ítems posibles exactos:
+  B) Subsección: "SMA"
+     - classificationType: "Actos de Sistema Medio Ambiental"
+       Ítems exactos:
+       * "DERRAME DE COMBUSTIBLE / QUÍMICOS"
        * "LUCES ENCENDIDAS"
        * "EQUIPOS Y MAQUINARIAS ENCENDIDAS"
        * "DESECHOS INORGÁNICOS (PAPEL, MADERA, PLASTICO, OTROS RECICLADOS)"
        * "ANIEGOS E INUNDACIONES"
        * "PLAGAS: ROEDORES / AVES / INSECTOS Y OTROS"
        * "FUGAS / DERRAMES / EMANACIONES"
-       * "OTROS 4"
+       * "OTROS AMBIENTALES (SMA)"
 
-  C) Subsección: "SSO" (Seguridad y Salud Ocupacional)
-     - Tipo: "Actos de Seguridad y Salud Ocupacional"
-       Ítems posibles exactos:
+  C) Subsección: "SSO"
+     - classificationType: "Actos de Seguridad y Salud Ocupacional"
+       Ítems exactos:
        * "NO USO DE EPP"
        * "MANIOBRAS PELIGROSAS"
        * "RIESGOS OCUPACIONALES (HERIDAS, FRACTURAS, OTROS)"
        * "ENFERMEDADES OCUPACIONALES (ERGONOMIA, INHALACIÓN, OTROS)"
-       * "OTROS 5"
+       * "USO DE BOTIQUINES / PRIMEROS AUXILIOS"
+       * "OTROS SALUD OCUPACIONAL (SSO)"
+`;
+
+// Helper: call Gemini JSON models with automatic fallback (gemini-4-hydrogen primary)
+async function generateGeminiJson(parts: any[]): Promise<{ text: string; modelUsed: string }> {
+  const modelsToTry = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+  let lastApiError: any = null;
+
+  for (const modelCandidate of modelsToTry) {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        console.log(`[AI Analysis] Intentando con modelo: ${modelCandidate} (intento ${attempt})...`);
+        const response = await ai.models.generateContent({
+          model: modelCandidate,
+          contents: parts,
+          config: {
+            responseMimeType: 'application/json',
+          },
+        });
+        if (response && response.text) {
+          console.log(`[AI Analysis] Éxito con modelo ${modelCandidate}`);
+          return { text: response.text, modelUsed: modelCandidate };
+        }
+      } catch (err: any) {
+        lastApiError = err;
+        console.warn(`[AI Analysis] Error con ${modelCandidate} (intento ${attempt}):`, err?.message || err);
+        await new Promise(res => setTimeout(res, 600));
+      }
+    }
+  }
+  throw lastApiError || new Error('No se recibió respuesta de Gemini.');
+}
+
+// 6. AI Document Analysis Endpoint (Word, PDF, Images)
+app.post('/api/ai/analyze-document', async (req, res) => {
+  try {
+    const { fileData, fileName, fileMimeType, fileText } = req.body;
+
+    const taxonomyContext = `
+${OFFICIAL_TAXONOMY_PROMPT}
+
+REGLAS PARA TÍTULOS EJECUTIVOS:
+- Redacta cada "title" de forma ejecutiva, clara, técnica y específica (4 a 11 palabras), por ejemplo: "Falla de chapa en portón de embarque norte" o "Estibas inestables en pasillo de bodega B".
+- NUNCA copies saludos ("Buenas noches...", "Estimado Coordinador...") ni pongas códigos genéricos como título.
 
 RESPONDE EXCLUSIVAMENTE CON UN OBJETO JSON VÁLIDO CON ESTA ESTRUCTURA:
 {
@@ -2366,7 +2160,7 @@ RESPONDE EXCLUSIVAMENTE CON UN OBJETO JSON VÁLIDO CON ESTA ESTRUCTURA:
   "detectedYear": 2026,
   "incidents": [
     {
-      "title": "Título conciso y profesional de la novedad",
+      "title": "Título conciso, técnico y profesional de la novedad",
       "mainSection": "SEGURIDAD_FISICA" | "SSOMA",
       "subSection": "SECURITY" | "KPI_MEJORA_SERVICIO" | "GESTION_INTERNA" | "SAFETY" | "SMA" | "SSO",
       "classificationType": "Nombre exacto del tipo",
@@ -2386,9 +2180,8 @@ RESPONDE EXCLUSIVAMENTE CON UN OBJETO JSON VÁLIDO CON ESTA ESTRUCTURA:
 }
 `;
 
-    const contents: any[] = [];
+    const parts: any[] = [];
 
-    // Comprehensive text extraction across Word, Excel, PDF, and plain text
     let textToAnalyze = fileText || '';
     if (fileData) {
       try {
@@ -2406,107 +2199,196 @@ RESPONDE EXCLUSIVAMENTE CON UN OBJETO JSON VÁLIDO CON ESTA ESTRUCTURA:
     if (!textToAnalyze && !fileMimeType?.startsWith('image/') && fileMimeType !== 'application/pdf') {
       textToAnalyze = 'Sin contenido de texto detectado';
     }
-    
-    // Clean and limit length for prompt optimization
+
     const trimmedText = textToAnalyze.length > 30000 ? textToAnalyze.slice(0, 30000) + '\n[...Contenido optimizado para análisis...]' : textToAnalyze;
 
     if (fileData && fileMimeType && fileMimeType.startsWith('image/')) {
-      // Inline image
-      contents.push({
-        parts: [
-          {
-            inlineData: {
-              data: fileData.split(',')[1] || fileData,
-              mimeType: fileMimeType,
-            },
+      parts.push(
+        {
+          inlineData: {
+            data: fileData.split(',')[1] || fileData,
+            mimeType: fileMimeType,
           },
-          {
-            text: `${taxonomyContext}\n\nAnaliza con criterio pericial de seguridad física, patrimonial e industrial esta evidencia fotográfica/documento adjunto: ${fileName || 'Archivo de Novedad'}`,
-          },
-        ],
-      });
-    } else if (fileData && (fileMimeType === 'application/pdf' || fileName?.toLowerCase().endsWith('.pdf'))) {
-      // Inline PDF alongside extracted text
-      contents.push({
-        parts: [
-          {
-            inlineData: {
-              data: fileData.split(',')[1] || fileData,
-              mimeType: 'application/pdf',
-            },
-          },
-          {
-            text: `${taxonomyContext}\n\nNombre del archivo PDF: ${fileName || 'Reporte.pdf'}\n\nTexto extraído del documento:\n${trimmedText || 'Lectura directa de documento PDF.'}`,
-          },
-        ],
-      });
-    } else {
-      contents.push({
-        parts: [
-          {
-            text: `${taxonomyContext}\n\nNombre del archivo: ${fileName}\n\nContenido extraído del documento (hojas de cálculo, minutas o texto operativo):\n${trimmedText}`,
-          },
-        ],
-      });
-    }
-
-    // Resilient generation with retry across allowed Gemini models
-    const modelsToTry = [
-      'gemini-4-hydrogen',
-      'gemini-3.1-flash-lite'
-    ];
-
-    let responseText = '';
-    let lastApiError: any = null;
-
-    for (const modelCandidate of modelsToTry) {
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        try {
-          console.log(`[AI Analysis] Intentando con modelo: ${modelCandidate} (intento ${attempt})...`);
-          const ai = await getAiClient();
-          const response = await ai.models.generateContent({
-            model: modelCandidate,
-            contents: contents[0].parts,
-            config: {
-              responseMimeType: 'application/json',
-            },
-          });
-          if (response && response.text) {
-            responseText = response.text;
-            console.log(`[AI Analysis] Éxito con modelo ${modelCandidate}`);
-            break;
-          }
-        } catch (err: any) {
-          lastApiError = err;
-          console.warn(`[AI Analysis] Error con ${modelCandidate} (intento ${attempt}):`, err?.message || err);
-          await new Promise(res => setTimeout(res, 800));
+        },
+        {
+          text: `${taxonomyContext}\n\nAnaliza con criterio pericial de seguridad física, patrimonial e industrial esta evidencia fotográfica/documento adjunto: ${fileName || 'Archivo de Novedad'}`,
         }
-      }
-      if (responseText) break;
+      );
+    } else if (fileData && (fileMimeType === 'application/pdf' || fileName?.toLowerCase().endsWith('.pdf'))) {
+      parts.push(
+        {
+          inlineData: {
+            data: fileData.split(',')[1] || fileData,
+            mimeType: 'application/pdf',
+          },
+        },
+        {
+          text: `${taxonomyContext}\n\nNombre del archivo PDF: ${fileName || 'Reporte.pdf'}\n\nTexto extraído del documento:\n${trimmedText || 'Lectura directa de documento PDF.'}`,
+        }
+      );
+    } else {
+      parts.push({
+        text: `${taxonomyContext}\n\nNombre del archivo: ${fileName}\n\nContenido extraído del documento:\n${trimmedText}`,
+      });
     }
 
     let parsedResult: any = null;
-
-    if (responseText) {
-      try {
-        parsedResult = JSON.parse(responseText);
-      } catch (e) {
-        console.error('Failed to parse Gemini JSON:', responseText);
-      }
+    try {
+      const { text: responseText } = await generateGeminiJson(parts);
+      parsedResult = JSON.parse(responseText);
+    } catch (err) {
+      console.warn('[AI Analysis] Fallback a motor determinístico:', err);
     }
 
-    // Heuristic contingency parser if Gemini API was temporarily unavailable (e.g. 503 spike in demand or 429 quota)
-    if (!parsedResult || !parsedResult.incidents || parsedResult.incidents.length === 0) {
-      if (lastApiError) {
-        console.log('[AI Analysis] Activando motor de procesamiento de contingencia inteligente con criterio experto de seguridad.');
-      }
+    if (!parsedResult || !Array.isArray(parsedResult.incidents) || parsedResult.incidents.length === 0) {
       parsedResult = parseDocumentWithRuleEngine(trimmedText, fileName || 'Reporte');
+    } else {
+      parsedResult.incidents = parsedResult.incidents.map((inc: any) => {
+        const normTax = normalizeTaxonomyFromAI(inc);
+        return {
+          ...inc,
+          ...normTax,
+          branch: normalizeBranchValue(inc.branch),
+        };
+      });
     }
 
     res.json({ success: true, result: parsedResult });
   } catch (error: any) {
     console.error('AI Analysis Error:', error);
     res.status(500).json({ success: false, error: error.message || 'Error al procesar el archivo con IA' });
+  }
+});
+
+// 6B. Unified AI Batch Classifier: receives rows extracted from Excel (which already preserve cell photos)
+// and generates accurate executive Titles + exact Official Taxonomy classification using Gemini
+app.post('/api/ai/classify-batch', async (req, res) => {
+  try {
+    const { fileName, rows } = req.body;
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return res.status(400).json({ success: false, error: 'Se requiere un arreglo de filas "rows".' });
+    }
+
+    const classifiedMap = new Map<string, any>();
+    let aiUsed = false;
+    const CHUNK_SIZE = 25;
+
+    for (let i = 0; i < rows.length; i += CHUNK_SIZE) {
+      const chunk = rows.slice(i, i + CHUNK_SIZE);
+      const compactInput = chunk.map((r: any) => ({
+        tempId: r.tempId,
+        rowNumber: r.rowNumber,
+        sheetName: r.sheetName,
+        rawUnidad: r.rawUnidad || r.branch,
+        rawArea: r.rawArea || r.specificLocation,
+        rawTipo: r.rawTipo || '',
+        rawNT: r.rawNT || '',
+        rawSeccion: r.rawSeccion || '',
+        rawItem: r.rawItem || '',
+        description: String(r.description || '').slice(0, 1200),
+        actionsTaken: String(r.actionsTaken || '').slice(0, 500),
+        status: r.status || 'ABIERTO',
+      }));
+
+      const prompt = `
+${OFFICIAL_TAXONOMY_PROMPT}
+
+TAREA ESPECÍFICA (CLASIFICACIÓN BATCH DE EXCEL):
+Se extrajeron filas de un archivo Excel llamado "${fileName || 'Bitacora.xlsx'}" (las fotos de las celdas ya se extrajeron por separado; tú debes perfeccionar el TÍTULO, la CLASIFICACIÓN OFICIAL, la SUCURSAL y las ACCIONES de cada fila).
+
+REGLAS CRÍTICAS:
+1. Devuelve UN objeto en "rows" por CADA "tempId" enviado, manteniendo el "tempId" EXACTAMENTE igual.
+2. "title": Redacta un título ejecutivo claro, técnico y preciso en español (4 a 11 palabras) que resuma el evento real y su área/planta (ej: "Corte de energía eléctrica pública en Planta Milagro" o "Pasos de seguridad despintados en patio de maniobras"). NUNCA incluyas saludos ("Buenas noches...", "Estimado...") ni pongas solo "OTROS 1".
+3. "mainSection", "subSection", "classificationType", "item": Usa EXACTAMENTE los valores válidos de la TAXONOMÍA OFICIAL DE ARRIBA según lo que realmente describe la novedad.
+   - Si en rawItem viene un ítem exacto oficial que coincide con la descripción, respétalo; si estaba mal clasificado o genérico, corrígelo al ítem oficial correcto.
+   - Ejemplo: falla eléctrica / corte de luz / generador -> SSOMA / SAFETY / Condiciones Subestándares / "CORTE DE FLUIDO ELÉCTRICO INT./ EXT."
+   - Ejemplo: pasos peatonales despintados / señalética -> SSOMA / SAFETY / Condiciones Subestándares / "FALTA DE SEÑALIZACIÓN O INADECUADA"
+   - Ejemplo: portón / chapa / candado / cerradura -> SEGURIDAD_FISICA / SECURITY / Condiciones Subestándares / "FALLA DE PUERTAS Y VENTANAS (CHAPAS, OTROS)"
+   - Ejemplo: cámara CCTV / monitor / grabación -> SEGURIDAD_FISICA / SECURITY / Condiciones Subestándares / "FALLA DE CCTV (CAMARA, MONITOR, GRABACIÓN)"
+   - Ejemplo: extintor vencido o faltante -> SSOMA / SAFETY / Condiciones Subestándares / "FALTA DE EXTINTORES O FECHAS VENCIDAS"
+4. "branch": Exactamente una de las 6 sucursales oficiales.
+5. "specificLocation": Área específica limpia dentro de la planta o agencia (ej. "Patio de Maniobras", "Garita Principal", "Bodega de Producto Terminado").
+6. "severity": "BAJA" | "MEDIA" | "ALTA" | "CRÍTICA".
+7. "status": "ABIERTO" | "EN_GESTION" | "REPORTADO_LEGIO" | "RESUELTO".
+8. "actionsTaken": Si el texto de la fila incluye acciones realizadas o en curso, extráelas limpias; si viene vacío, deja "".
+
+FILAS A ANALIZAR:
+${JSON.stringify(compactInput, null, 2)}
+
+RESPONDE EXCLUSIVAMENTE CON JSON VÁLIDO:
+{
+  "rows": [
+    {
+      "tempId": "el tempId exacto",
+      "title": "...",
+      "mainSection": "SEGURIDAD_FISICA" | "SSOMA",
+      "subSection": "...",
+      "classificationType": "...",
+      "item": "...",
+      "branch": "...",
+      "specificLocation": "...",
+      "severity": "BAJA" | "MEDIA" | "ALTA" | "CRÍTICA",
+      "status": "ABIERTO" | "EN_GESTION" | "REPORTADO_LEGIO" | "RESUELTO",
+      "actionsTaken": "..."
+    }
+  ]
+}
+`;
+
+      try {
+        const { text } = await generateGeminiJson([{ text: prompt }]);
+        const parsed = JSON.parse(text);
+        if (parsed && Array.isArray(parsed.rows)) {
+          aiUsed = true;
+          for (const aiRow of parsed.rows) {
+            if (!aiRow?.tempId) continue;
+            const normTax = normalizeTaxonomyFromAI(aiRow);
+            classifiedMap.set(aiRow.tempId, {
+              tempId: aiRow.tempId,
+              title: typeof aiRow.title === 'string' && aiRow.title.trim() ? aiRow.title.trim() : undefined,
+              ...normTax,
+              branch: aiRow.branch ? normalizeBranchValue(aiRow.branch) : undefined,
+              specificLocation: typeof aiRow.specificLocation === 'string' && aiRow.specificLocation.trim()
+                ? aiRow.specificLocation.trim()
+                : undefined,
+              severity: ['BAJA', 'MEDIA', 'ALTA', 'CRÍTICA'].includes(String(aiRow.severity).toUpperCase())
+                ? String(aiRow.severity).toUpperCase()
+                : undefined,
+              status: ['ABIERTO', 'EN_GESTION', 'REPORTADO_LEGIO', 'RESUELTO'].includes(String(aiRow.status).toUpperCase())
+                ? String(aiRow.status).toUpperCase()
+                : undefined,
+              actionsTaken: typeof aiRow.actionsTaken === 'string' ? aiRow.actionsTaken.trim() : undefined,
+            });
+          }
+        }
+      } catch (chunkErr: any) {
+        console.warn('[AI Batch Classify] Error en chunk, conservando clasificación base:', chunkErr?.message || chunkErr);
+      }
+    }
+
+    const classifiedRows = rows.map((r: any) => {
+      const aiMatch = classifiedMap.get(r.tempId);
+      if (!aiMatch) return r;
+      return {
+        ...r,
+        title: aiMatch.title || r.title,
+        mainSection: aiMatch.mainSection || r.mainSection,
+        subSection: aiMatch.subSection || r.subSection,
+        classificationType: aiMatch.classificationType || r.classificationType,
+        item: aiMatch.item || r.item,
+        branch: aiMatch.branch || r.branch,
+        specificLocation: aiMatch.specificLocation || r.specificLocation,
+        severity: aiMatch.severity || r.severity,
+        status: aiMatch.status || r.status,
+        actionsTaken: aiMatch.actionsTaken !== undefined && aiMatch.actionsTaken !== '' ? aiMatch.actionsTaken : r.actionsTaken,
+        aiClassified: true,
+      };
+    });
+
+    res.json({ success: true, aiUsed, classifiedRows });
+  } catch (error: any) {
+    console.error('Error in /api/ai/classify-batch:', error);
+    res.status(500).json({ success: false, error: error.message || 'Error al clasificar lote con IA' });
   }
 });
 
@@ -2686,31 +2568,13 @@ function parseDocumentWithRuleEngine(rawText: string, fileName: string) {
 
 // Setup Vite middleware in dev or static files in prod
 async function startServer() {
-  const httpServer = http.createServer(app);
-
   if (process.env.NODE_ENV !== 'production') {
-    let viteInstance: any = null;
-    const viteReady = import('vite').then(({ createServer: createViteServer }) =>
-      createViteServer({
-        server: {
-          middlewareMode: true,
-          hmr: false,
-        },
-        appType: 'spa',
-      })
-    ).then((vite) => {
-      viteInstance = vite;
-      return vite;
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
     });
-
-    app.use(async (req, res, next) => {
-      try {
-        const vite = viteInstance || (await viteReady);
-        vite.middlewares(req, res, next);
-      } catch (err) {
-        next(err);
-      }
-    });
+    app.use(vite.middlewares);
   } else {
     const distPath = path.join(__dirname, 'dist');
     app.use(express.static(distPath));
@@ -2719,16 +2583,8 @@ async function startServer() {
     });
   }
 
-  httpServer.on('error', (err) => {
-    console.error('[Backend] Server listen error:', err);
-  });
-
-  httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server listening on http://0.0.0.0:${PORT}`);
-    // Defer Firestore sync so port 3000 becomes ready immediately on startup
-    setTimeout(() => {
-      syncFromFirestore().catch(() => {});
-    }, 3000);
+  app.listen(PORT, () => {
+    console.log(`Server listening on port ${PORT}`);
   });
 }
 

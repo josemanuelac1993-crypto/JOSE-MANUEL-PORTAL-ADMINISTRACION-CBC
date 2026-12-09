@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Incident, IncidentStatus } from '../types';
 import { compressImageFile } from '../utils/imageCompressor';
 import { generateWordBlob } from '../utils/wordExportHelper';
@@ -21,31 +21,26 @@ import {
   ChevronUp,
   Trash2,
   Pencil,
-  Check
+  Check,
+  Loader2
 } from 'lucide-react';
 
 interface IncidentModalProps {
   incident: Incident | null;
   onClose: () => void;
-  onUpdateIncident?: (id: string, updates: Partial<Incident>) => Promise<void> | void;
   onUpdateStatus?: (id: string, newStatus: IncidentStatus, followUpNote?: string) => void;
+  onUpdateIncident?: (id: string, updates: Partial<Incident>) => Promise<void> | void;
   onAddEvidenceImage?: (id: string, imageUrl: string) => void;
   onDeleteIncident?: (id: string) => void;
-  consoleToken?: string | null;
-  onRequireConsoleAuth?: (actionLabel: string, onSuccess: () => void) => void;
-  onAuthError?: () => void;
 }
 
 export const IncidentModal: React.FC<IncidentModalProps> = ({
   incident,
   onClose,
-  onUpdateIncident,
   onUpdateStatus,
+  onUpdateIncident,
   onAddEvidenceImage,
-  onDeleteIncident,
-  consoleToken,
-  onRequireConsoleAuth,
-  onAuthError
+  onDeleteIncident
 }) => {
   const [selectedImageIndex, setSelectedImageIndex] = useState(0);
   const [activeImageZoom, setActiveImageZoom] = useState<string | null>(null);
@@ -58,50 +53,42 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
   const [savingTitle, setSavingTitle] = useState(false);
 
   useEffect(() => {
-    setSelectedImageIndex(0);
-    setSelectedStatus(incident?.status || 'ABIERTO');
-    setIsEditingTitle(false);
-    setEditedTitle(incident?.title || '');
-    setSavingTitle(false);
-  }, [incident?.id, incident?.title, incident?.status]);
+    if (incident) {
+      setSelectedStatus(incident.status);
+      setEditedTitle(incident.title);
+      setIsEditingTitle(false);
+      setSelectedImageIndex(0);
+    }
+  }, [incident?.id]);
+
+  useEffect(() => {
+    if (incident) {
+      setSelectedStatus(incident.status);
+      if (!isEditingTitle) {
+        setEditedTitle(incident.title);
+      }
+    }
+  }, [incident?.status, incident?.title, isEditingTitle]);
 
   if (!incident) return null;
 
   const images = incident.evidenceImages || [];
   const currentImage = images[selectedImageIndex] || images[0];
 
-  const runWithAuth = (actionLabel: string, action: () => void) => {
-    if (consoleToken || !onRequireConsoleAuth) {
-      action();
-    } else {
-      onRequireConsoleAuth(actionLabel, action);
-    }
-  };
-
-  const handleStartEditTitle = () => {
-    runWithAuth('editar el título de la novedad', () => {
+  const handleSaveTitle = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const trimmed = editedTitle.trim();
+    if (!trimmed || trimmed === incident.title) {
       setEditedTitle(incident.title);
-      setIsEditingTitle(true);
-    });
-  };
-
-  const handleCancelEditTitle = () => {
-    setEditedTitle(incident.title);
-    setIsEditingTitle(false);
-  };
-
-  const handleSaveTitle = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmedTitle = editedTitle.trim();
-    if (!trimmedTitle || !onUpdateIncident) return;
-    if (trimmedTitle === incident.title) {
       setIsEditingTitle(false);
       return;
     }
 
     setSavingTitle(true);
     try {
-      await onUpdateIncident(incident.id, { title: trimmedTitle });
+      if (onUpdateIncident) {
+        await onUpdateIncident(incident.id, { title: trimmed });
+      }
       setIsEditingTitle(false);
     } finally {
       setSavingTitle(false);
@@ -109,70 +96,55 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
   };
 
   const handleStatusChange = (status: IncidentStatus) => {
-    runWithAuth('actualizar el estado de la novedad', () => {
-      setSelectedStatus(status);
-      if (onUpdateStatus) {
-        onUpdateStatus(incident.id, status);
-      }
-    });
+    setSelectedStatus(status);
+    if (onUpdateStatus) {
+      onUpdateStatus(incident.id, status);
+    } else if (onUpdateIncident) {
+      onUpdateIncident(incident.id, { status });
+    }
   };
 
   const handleAddNote = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newNote.trim() || !onUpdateStatus) return;
-    const noteToSave = newNote.trim();
-    runWithAuth('agregar una nota de seguimiento', () => {
-      onUpdateStatus(incident.id, selectedStatus, noteToSave);
-      setNewNote('');
-    });
+    onUpdateStatus(incident.id, selectedStatus, newNote.trim());
+    setNewNote('');
   };
 
   const handleAttachImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const uploadPhoto = async () => {
-      setUploadingImage(true);
-      try {
-        // Compress and optimize image on client side before upload
-        const optimizedDataUrl = await compressImageFile(file);
-        
-        if (onAddEvidenceImage) {
-          await onAddEvidenceImage(incident.id, optimizedDataUrl);
-        } else {
-          // Direct API call fallback
-          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-          if (consoleToken) headers.Authorization = `Bearer ${consoleToken}`;
-          const res = await fetch(`/api/incidents/${incident.id}/evidence`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ imageUrl: optimizedDataUrl })
-          });
-          if (res.status === 401) {
-            onAuthError?.();
-            return;
-          }
-          const data = await res.json();
-          if (data.success && data.incident) {
-            incident.evidenceImages = data.incident.evidenceImages;
-          }
+    setUploadingImage(true);
+    try {
+      // Compress and optimize image on client side before upload
+      const optimizedDataUrl = await compressImageFile(file);
+      
+      if (onAddEvidenceImage) {
+        await onAddEvidenceImage(incident.id, optimizedDataUrl);
+      } else {
+        // Direct API call fallback
+        const res = await fetch(`/api/incidents/${incident.id}/evidence`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ imageUrl: optimizedDataUrl })
+        });
+        const data = await res.json();
+        if (data.success && data.incident) {
+          incident.evidenceImages = data.incident.evidenceImages;
         }
-        
-        // Auto-select latest image index
-        const newLen = incident.evidenceImages?.length || 1;
-        setSelectedImageIndex(Math.max(0, newLen - 1));
-      } catch (err: any) {
-        console.error('Error attaching image:', err);
-        alert('Error al adjuntar la imagen: ' + (err.message || 'Intente nuevamente.'));
-      } finally {
-        setUploadingImage(false);
-        e.target.value = '';
       }
-    };
-
-    runWithAuth('adjuntar una fotografía de evidencia', () => {
-      uploadPhoto();
-    });
+      
+      // Auto-select latest image index
+      const newLen = incident.evidenceImages?.length || 1;
+      setSelectedImageIndex(Math.max(0, newLen - 1));
+    } catch (err: any) {
+      console.error('Error attaching image:', err);
+      alert('Error al adjuntar la imagen: ' + (err.message || 'Intente nuevamente.'));
+    } finally {
+      setUploadingImage(false);
+      e.target.value = '';
+    }
   };
 
   const getStatusBadge = (status: IncidentStatus) => {
@@ -271,12 +243,10 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
             {onDeleteIncident && (
               <button
                 onClick={() => {
-                  runWithAuth(`eliminar el registro #${incident.id}`, () => {
-                    if (window.confirm(`¿Estás seguro de eliminar el registro #${incident.id} - "${incident.title}"?`)) {
-                      onDeleteIncident(incident.id);
-                      onClose();
-                    }
-                  });
+                  if (window.confirm(`¿Estás seguro de eliminar el registro #${incident.id} - "${incident.title}"?`)) {
+                    onDeleteIncident(incident.id);
+                    onClose();
+                  }
                 }}
                 className="p-2 text-red-600 hover:text-white bg-red-50 hover:bg-red-600 rounded-xl transition-colors border border-red-200 hover:border-red-600 shadow-2xs group/modal-del"
                 title="Eliminar este registro en caso de error"
@@ -307,66 +277,62 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
         {/* Modal Body - Simple, focused, visual layout */}
         <div className="px-6 py-5 overflow-y-auto space-y-6">
           
-          {/* Top Title & Subheading */}
+          {/* Top Title & Subheading with Inline Name Editing */}
           <div>
             {isEditingTitle ? (
-              <form onSubmit={handleSaveTitle} className="space-y-2">
-                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                  <input
-                    type="text"
-                    value={editedTitle}
-                    onChange={(e) => setEditedTitle(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Escape') {
-                        e.preventDefault();
-                        handleCancelEditTitle();
-                      }
+              <form onSubmit={handleSaveTitle} className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <input
+                  type="text"
+                  value={editedTitle}
+                  onChange={(e) => setEditedTitle(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      setEditedTitle(incident.title);
+                      setIsEditingTitle(false);
+                    }
+                  }}
+                  autoFocus
+                  placeholder="Nombre o título de la novedad..."
+                  className="flex-1 text-base sm:text-xl font-black text-slate-900 bg-slate-50 border-2 border-teal-500 rounded-xl px-3 py-1.5 focus:outline-none"
+                />
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="submit"
+                    disabled={savingTitle || !editedTitle.trim()}
+                    className="inline-flex items-center gap-1 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white px-3 py-2 rounded-xl text-xs font-bold shadow-xs transition-colors"
+                  >
+                    {savingTitle ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                    <span>{savingTitle ? 'Guardando...' : 'Guardar Nombre'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditedTitle(incident.title);
+                      setIsEditingTitle(false);
                     }}
-                    placeholder="Escribe el título de la novedad..."
-                    maxLength={200}
-                    autoFocus
-                    disabled={savingTitle}
-                    className="flex-1 bg-white border-2 border-red-500 rounded-xl px-3.5 py-2 text-base sm:text-lg font-bold text-slate-900 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-red-200"
-                  />
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="submit"
-                      disabled={savingTitle || !editedTitle.trim()}
-                      className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold shadow-2xs transition-colors"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                      <span>{savingTitle ? 'Guardando...' : 'Guardar'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleCancelEditTitle}
-                      disabled={savingTitle}
-                      className="inline-flex items-center justify-center gap-1 px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 text-xs font-bold transition-colors"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                      <span>Cancelar</span>
-                    </button>
-                  </div>
+                    className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition-colors"
+                  >
+                    Cancelar
+                  </button>
                 </div>
-                <p className="text-[11px] text-slate-500">
-                  Presiona <strong>Enter</strong> o haz clic en <strong>Guardar</strong> para actualizar el título en la matriz y en la nube.
-                </p>
               </form>
             ) : (
-              <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start justify-between gap-3 group">
                 <h2 className="text-xl sm:text-2xl font-black text-slate-900 leading-snug">
                   {incident.title}
                 </h2>
                 {onUpdateIncident && (
                   <button
                     type="button"
-                    onClick={handleStartEditTitle}
-                    className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 hover:border-slate-300 text-slate-700 text-xs font-bold transition-colors"
-                    title="Editar título de la novedad manualmente"
-                    aria-label="Editar título"
+                    onClick={() => {
+                      setEditedTitle(incident.title);
+                      setIsEditingTitle(true);
+                    }}
+                    className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-bold text-slate-600 hover:text-teal-800 bg-slate-100 hover:bg-teal-50 border border-slate-200 hover:border-teal-300 rounded-xl transition-all"
+                    title="Editar nombre de la novedad (se sincroniza en matriz, nube y reportes)"
                   >
-                    <Pencil className="w-3.5 h-3.5 text-slate-600" />
-                    <span>Editar título</span>
+                    <Pencil className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Editar nombre</span>
                   </button>
                 )}
               </div>
@@ -616,12 +582,10 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  runWithAuth(`eliminar el registro #${incident.id}`, () => {
-                    if (window.confirm(`¿Deseas eliminar permanentemente el registro #${incident.id} - "${incident.title}"?`)) {
-                      onDeleteIncident(incident.id);
-                      onClose();
-                    }
-                  });
+                  if (window.confirm(`¿Deseas eliminar permanentemente el registro #${incident.id} - "${incident.title}"?`)) {
+                    onDeleteIncident(incident.id);
+                    onClose();
+                  }
                 }}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-red-600 hover:text-white bg-red-50 hover:bg-red-600 border border-red-200 hover:border-red-600 rounded-xl transition-all shadow-2xs group"
                 title="Eliminar este registro en caso de error"

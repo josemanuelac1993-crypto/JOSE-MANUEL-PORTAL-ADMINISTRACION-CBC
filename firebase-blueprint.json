@@ -26,7 +26,8 @@
         "cctvCaseResolved": { "type": "boolean" },
         "evidenceImages": { "type": "array" },
         "userId": { "type": "string" },
-        "userEmail": { "type": "string" }
+        "userEmail": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "title", "branch", "mainSection", "timestamp"]
     },
@@ -59,7 +60,9 @@
         "uploadedBy": { "type": "string" },
         "fileData": { "type": "string" },
         "category": { "type": "string" },
-        "tags": { "type": "array" }
+        "tags": { "type": "array" },
+        "assignedIncidentId": { "type": "string" },
+        "assignedIncidentTitle": { "type": "string" }
       },
       "required": ["id", "folderId", "name"]
     }

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import * as XLSX from 'xlsx';
 import { 
   Incident, 
@@ -17,14 +17,12 @@ import { KPIDashboardView } from './components/KPIDashboardView';
 import { IncidentListView } from './components/IncidentListView';
 import { IncidentModal } from './components/IncidentModal';
 import { NewIncidentModal } from './components/NewIncidentModal';
-import { AIUploadModal } from './components/AIUploadModal';
+import { UnifiedImportModal } from './components/UnifiedImportModal';
 import { OperatorSwitchModal } from './components/OperatorSwitchModal';
 import { DocumentDriveView } from './components/DocumentDriveView';
-import { ClippyWidget } from './components/ClippyWidget';
+import { AIChatDrawer } from './components/AIChatDrawer';
 import { ExecutiveReportModal } from './components/ExecutiveReportModal';
-import { ExcelBatchModal } from './components/ExcelBatchModal';
 import { GoogleWorkspaceModal } from './components/GoogleWorkspaceModal';
-import { ConsoleAuthModal } from './components/ConsoleAuthModal';
 import { EcuadorCornerFlag } from './components/EcuadorCornerFlag';
 import { User } from 'firebase/auth';
 import { auth, initAuth, googleSignIn, logoutGoogle, getStoredToken } from './services/googleAuth';
@@ -39,7 +37,8 @@ import {
   fetchFoldersFromFirestore,
   saveFoldersToFirestore,
   fetchDocumentsFromFirestore,
-  saveDocumentToFirestore
+  saveDocumentToFirestore,
+  syncIncidentTitleAcrossDocsInFirestore
 } from './services/firestoreService';
 import { 
   Loader2, 
@@ -51,28 +50,18 @@ import {
   Bot
 } from 'lucide-react';
 
-const deduplicateIncidents = (list: Incident[]): Incident[] => {
-  const seen = new Map<string, Incident>();
-  for (const item of Array.isArray(list) ? list : []) {
-    if (item?.id && !seen.has(item.id)) {
-      seen.set(item.id, item);
-    }
-  }
-  return Array.from(seen.values());
-};
-
 export default function App() {
-  // Hydrate incidents from localStorage immediately to guarantee 100% zero data loss on refresh/login
-  const [incidents, setIncidents] = useState<Incident[]>(() => {
+  // Clear all previous caches to guarantee 100% clean startup
+  useEffect(() => {
     try {
-      const cached = localStorage.getItem('liderman_incidents_cache_v2');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed) && parsed.length > 0) return deduplicateIncidents(parsed);
-      }
+      localStorage.removeItem('liderman_incidents_cache');
+      localStorage.removeItem('liderman_incidents_cache_v2');
+      localStorage.removeItem('liderman_incidents_clean_v3');
     } catch {}
-    return [];
-  });
+  }, []);
+
+  // Initialize clean incidents array (0 records)
+  const [incidents, setIncidents] = useState<Incident[]>(() => []);
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -130,17 +119,21 @@ export default function App() {
   // Modals & Integrations
   const [selectedIncident, setSelectedIncident] = useState<Incident | null>(null);
   const [showNewIncidentModal, setShowNewIncidentModal] = useState(false);
-  const [showAIUploadModal, setShowAIUploadModal] = useState(false);
+  const [showUnifiedUploadModal, setShowUnifiedUploadModal] = useState(false);
+  const [driveImportFile, setDriveImportFile] = useState<{ buffer: ArrayBuffer; fileName: string } | null>(null);
   const [showOperatorModal, setShowOperatorModal] = useState(false);
+  const [showAIChatDrawer, setShowAIChatDrawer] = useState(false);
   const [showExecutiveReportModal, setShowExecutiveReportModal] = useState(false);
-  const [showExcelBatchModal, setShowExcelBatchModal] = useState(false);
   const [showGoogleWorkspaceModal, setShowGoogleWorkspaceModal] = useState(false);
 
-  // Console access protection state (in-memory only for security)
-  const [consoleToken, setConsoleToken] = useState<string | null>(null);
-  const [showConsoleAuthModal, setShowConsoleAuthModal] = useState(false);
-  const [authActionLabel, setAuthActionLabel] = useState<string>('continuar');
-  const pendingAuthActionRef = useRef<(() => void) | null>(null);
+  // Keep open IncidentModal synchronized whenever incidents list updates (Firestore snapshot / AI Chat / edits)
+  useEffect(() => {
+    setSelectedIncident(prev => {
+      if (!prev) return null;
+      const latest = incidents.find(i => i.id === prev.id);
+      return latest || prev;
+    });
+  }, [incidents]);
 
   // Google Workspace Auth State - hydrated immediately to prevent loss on page refresh
   const [googleUser, setGoogleUser] = useState<User | null>(() => auth.currentUser);
@@ -148,15 +141,23 @@ export default function App() {
 
   // Validate Firestore connection on boot
   useEffect(() => {
-    validateFirestoreConnection().catch(() => {});
+    validateFirestoreConnection().catch(console.warn);
   }, []);
 
-  // Fetch initial incidents from Backend first to avoid unnecessary Firestore daily read usage
+  // Fetch initial incidents from Google Cloud Firestore & Backend
   const fetchIncidents = async () => {
     try {
       setLoading(true);
+      
+      // 1. Fetch from Firestore (Direct Cloud Persistence)
+      let cloudIncidents: Incident[] = [];
+      try {
+        cloudIncidents = await fetchIncidentsFromFirestore();
+      } catch (fsErr) {
+        console.warn('[Firestore] Error al cargar desde Firestore:', fsErr);
+      }
 
-      // 1. Fetch from Backend primary dataset
+      // 2. Fetch from Backend
       let serverIncidents: Incident[] = [];
       try {
         const res = await fetch('/api/incidents');
@@ -168,19 +169,8 @@ export default function App() {
         console.warn('[Backend] Error al cargar desde API:', srvErr);
       }
 
-      // 2. Fallback to Firestore only if backend dataset is empty
-      let cloudIncidents: Incident[] = [];
-      if (serverIncidents.length === 0) {
-        try {
-          cloudIncidents = await fetchIncidentsFromFirestore();
-        } catch {
-          // Handled cleanly in firestoreService
-        }
-      }
-
-      const masterList = deduplicateIncidents(
-        serverIncidents.length >= cloudIncidents.length ? serverIncidents : cloudIncidents
-      );
+      // Choose most complete dataset
+      const masterList = cloudIncidents.length >= serverIncidents.length ? cloudIncidents : serverIncidents;
 
       if (masterList.length > 0) {
         setIncidents(masterList);
@@ -188,39 +178,19 @@ export default function App() {
           localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(masterList));
         } catch { }
 
-        // Sync missing side only when console session is authorized
-        if (consoleToken && cloudIncidents.length > 0 && serverIncidents.length === 0) {
+        // Sync missing side
+        if (cloudIncidents.length > 0 && serverIncidents.length === 0) {
           fetch('/api/incidents/batch', {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${consoleToken}`
-            },
+            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ items: cloudIncidents })
           }).catch(() => {});
+        } else if (serverIncidents.length > 0 && cloudIncidents.length === 0) {
+          saveBatchIncidentsToFirestore(serverIncidents, googleUser).catch(() => {});
         }
       } else {
-        // Fallback to local cache if cloud/server are temporarily empty
-        try {
-          const cached = localStorage.getItem('liderman_incidents_cache_v2');
-          if (cached) {
-            const parsed = JSON.parse(cached);
-            if (Array.isArray(parsed) && parsed.length > 0) {
-              const cleanCached = deduplicateIncidents(parsed);
-              setIncidents(cleanCached);
-              if (consoleToken) {
-                fetch('/api/incidents/batch', {
-                  method: 'POST',
-                  headers: {
-                    'Content-Type': 'application/json',
-                    Authorization: `Bearer ${consoleToken}`
-                  },
-                  body: JSON.stringify({ items: cleanCached })
-                }).catch(() => {});
-              }
-            }
-          }
-        } catch { }
+        // Start completely clean with 0 incidents as requested
+        setIncidents([]);
       }
     } catch (err: any) {
       console.error('Error fetching incidents:', err);
@@ -230,24 +200,23 @@ export default function App() {
     }
   };
 
-  // Attach realtime Firestore listener only when user is authenticated
+  // Realtime subscription to Firestore changes
   useEffect(() => {
-    if (!googleUser) return;
     const unsubscribe = subscribeToIncidents(
       (cloudList) => {
         if (Array.isArray(cloudList) && cloudList.length > 0) {
-          const cleanList = deduplicateIncidents(cloudList);
-          setIncidents(cleanList);
+          setIncidents(cloudList);
           try {
-            localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(cleanList));
+            localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(cloudList));
           } catch { }
         }
-      }
+      },
+      (err) => console.warn('[Realtime Firestore] Info en sincronización:', err)
     );
     return () => {
       if (typeof unsubscribe === 'function') unsubscribe();
     };
-  }, [googleUser]);
+  }, []);
 
   // Initialize Firebase Auth listener once on mount without repetitive toasts
   useEffect(() => {
@@ -267,24 +236,27 @@ export default function App() {
     };
   }, []);
 
-  // Fetch repository folders and documents (backend first, Firestore fallback)
+  // Fetch repository folders and documents
   const fetchDocuments = async () => {
     try {
+      // 1. Fetch from Firestore
+      const cloudFolders = await fetchFoldersFromFirestore();
+      const cloudDocs = await fetchDocumentsFromFirestore();
+
+      if (cloudFolders.length > 0) setFolders(cloudFolders);
+      if (cloudDocs.length > 0) setDocuments(cloudDocs);
+
+      // 2. Fetch from backend as fallback / mirror
       const res = await fetch('/api/documents');
       const data = await res.json();
-      const srvFolders = data.success && Array.isArray(data.folders) ? data.folders : [];
-      const srvDocs = data.success && Array.isArray(data.documents) ? data.documents : [];
-
-      if (srvFolders.length > 0) setFolders(srvFolders);
-      if (srvDocs.length > 0) setDocuments(srvDocs);
-
-      if (srvFolders.length === 0) {
-        const cloudFolders = await fetchFoldersFromFirestore();
-        if (cloudFolders.length > 0) setFolders(cloudFolders);
-      }
-      if (srvDocs.length === 0) {
-        const cloudDocs = await fetchDocumentsFromFirestore();
-        if (cloudDocs.length > 0) setDocuments(cloudDocs);
+      if (data.success) {
+        if (cloudFolders.length === 0 && data.folders?.length > 0) {
+          setFolders(data.folders);
+          saveFoldersToFirestore(data.folders).catch(() => {});
+        }
+        if (cloudDocs.length === 0 && data.documents?.length > 0) {
+          setDocuments(data.documents);
+        }
       }
     } catch (err) {
       console.error('Error fetching documents:', err);
@@ -301,346 +273,237 @@ export default function App() {
     setTimeout(() => setToastMessage(null), 4000);
   };
 
-  const requireConsoleAuth = (actionLabel: string, action: () => void) => {
-    if (consoleToken) {
-      action();
-      return;
-    }
-    setAuthActionLabel(actionLabel);
-    pendingAuthActionRef.current = action;
-    setShowConsoleAuthModal(true);
-  };
-
-  const handleAuthExpired = () => {
-    setConsoleToken(null);
-    showToast('🔒 Se requiere autorización de consola para realizar esta operación.');
-  };
-
-  const getAuthHeaders = (): Record<string, string> => {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (consoleToken) headers.Authorization = `Bearer ${consoleToken}`;
-    return headers;
-  };
-
   // Delete incident from server, Firestore, and local state
   const handleDeleteIncident = async (id: string) => {
-    requireConsoleAuth(`eliminar el registro #${id}`, async () => {
-      try {
-        // 1. Delete on backend first (protected by console password)
-        const res = await fetch(`/api/incidents/${encodeURIComponent(id)}`, {
-          method: 'DELETE',
-          headers: getAuthHeaders()
-        });
-        if (res.status === 401) {
-          handleAuthExpired();
-          return;
-        }
-        const data = await res.json();
-        if (data.success) {
-          // 2. Delete in Firestore cloud
-          deleteIncidentFromFirestore(id, googleUser).catch(console.warn);
+    try {
+      // 1. Delete in Firestore cloud
+      deleteIncidentFromFirestore(id, googleUser).catch(console.warn);
 
-          setIncidents(prev => {
-            const updated = prev.filter(i => i.id !== id);
-            try {
-              localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(updated));
-            } catch { }
-            return updated;
-          });
-          if (selectedIncident?.id === id) {
-            setSelectedIncident(null);
-          }
-          showToast(`✓ Registro #${id} eliminado correctamente de la nube.`);
-        } else {
-          alert(data.error || 'No se pudo eliminar el registro.');
+      // 2. Delete on backend
+      const res = await fetch(`/api/incidents/${encodeURIComponent(id)}`, {
+        method: 'DELETE'
+      });
+      const data = await res.json();
+      if (data.success) {
+        setIncidents(prev => {
+          const updated = prev.filter(i => i.id !== id);
+          try {
+            localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(updated));
+          } catch { }
+          return updated;
+        });
+        if (selectedIncident?.id === id) {
+          setSelectedIncident(null);
         }
-      } catch (err) {
-        console.error('Error deleting incident:', err);
-        alert('Error de conexión al eliminar el registro.');
+        showToast(`✓ Registro #${id} eliminado correctamente de la nube.`);
+      } else {
+        alert(data.error || 'No se pudo eliminar el registro.');
       }
-    });
+    } catch (err) {
+      console.error('Error deleting incident:', err);
+      alert('Error de conexión al eliminar el registro.');
+    }
   };
 
   // Create manual incident from operator
   const handleCreateIncident = async (newIncidentData: Partial<Incident>) => {
-    requireConsoleAuth('registrar una novedad en la plataforma', async () => {
-      try {
-        const res = await fetch('/api/incidents', {
-          method: 'POST',
-          headers: getAuthHeaders(),
-          body: JSON.stringify(newIncidentData)
-        });
-        if (res.status === 401) {
-          handleAuthExpired();
-          return;
-        }
-        const data = await res.json();
-        if (data.success && data.incident) {
-          const fullIncident = data.incident;
-
-          // Save to Firestore cloud
-          saveIncidentToFirestore(fullIncident, googleUser).catch(console.warn);
-
-          setIncidents(prev => {
-            const updated = deduplicateIncidents([fullIncident, ...prev]);
-            try {
-              localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(updated));
-            } catch { }
-            return updated;
-          });
-          setShowNewIncidentModal(false);
-          showToast(`✓ Novedad ${fullIncident.id} registrada y respaldada en Google Cloud.`);
-          setSelectedIncident(fullIncident);
-        } else {
-          alert(data.error || 'Error al guardar la novedad');
-        }
-      } catch (err: any) {
-        console.error('Error saving incident:', err);
-        alert('Error de conexión al registrar la novedad.');
-      }
-    });
-  };
-
-  // Update incident status or add follow-up note
-  const handleUpdateIncidentStatus = async (id: string, newStatus: IncidentStatus, followUpNoteText?: string) => {
-    requireConsoleAuth('actualizar el estado o seguimiento de la novedad', async () => {
-      const target = incidents.find(i => i.id === id);
-      if (!target) return;
-
-      const followUps = [...(target.followUps || [])];
-      if (followUpNoteText) {
-        followUps.push({
-          id: `flw-${Date.now()}`,
-          date: new Date().toISOString(),
-          author: currentOperator.name,
-          note: followUpNoteText,
-          statusChange: newStatus
-        });
-      }
-
-      const updatedIncident: Incident = {
-        ...target,
-        status: newStatus,
-        followUps
-      };
-
-      try {
-        const res = await fetch(`/api/incidents/${id}`, {
-          method: 'PUT',
-          headers: getAuthHeaders(),
-          body: JSON.stringify({
-            status: newStatus,
-            followUps
-          })
-        });
-        if (res.status === 401) {
-          handleAuthExpired();
-          return;
-        }
-        const data = await res.json();
-        const finalItem = (data.success && data.incident) ? data.incident : updatedIncident;
+    try {
+      const res = await fetch('/api/incidents', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(newIncidentData)
+      });
+      const data = await res.json();
+      if (data.success && data.incident) {
+        const fullIncident = data.incident;
 
         // Save to Firestore cloud
-        saveIncidentToFirestore(finalItem, googleUser).catch(console.warn);
+        saveIncidentToFirestore(fullIncident, googleUser).catch(console.warn);
 
         setIncidents(prev => {
-          const list = prev.map(item => item.id === id ? finalItem : item);
+          const updated = [fullIncident, ...prev];
+          try {
+            localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(updated));
+          } catch { }
+          return updated;
+        });
+        setShowNewIncidentModal(false);
+        showToast(`✓ Novedad ${fullIncident.id} registrada y respaldada en Google Cloud.`);
+        setSelectedIncident(fullIncident);
+      } else {
+        alert(data.error || 'Error al guardar la novedad');
+      }
+    } catch (err: any) {
+      console.error('Error saving incident:', err);
+      alert('Error de conexión al registrar la novedad.');
+    }
+  };
+
+  // Unified incident updater (title/name, status, followUps, details) synced across ALL layers
+  const handleUpdateIncident = async (id: string, updates: Partial<Incident>) => {
+    const target = incidents.find(i => i.id === id) || (selectedIncident?.id === id ? selectedIncident : undefined);
+    if (!target) return;
+
+    const updatedIncident: Incident = {
+      ...target,
+      ...updates,
+      updatedAt: new Date().toISOString()
+    };
+
+    // 1. Update local React state & localStorage immediately
+    setIncidents(prev => {
+      const list = prev.map(item => (item.id === id ? updatedIncident : item));
+      try {
+        localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(list));
+      } catch { }
+      return list;
+    });
+    setSelectedIncident(updatedIncident);
+
+    if (typeof updates.title === 'string' && updates.title.trim()) {
+      setDocuments(prev =>
+        prev.map(d => (d.assignedIncidentId === id ? { ...d, assignedIncidentTitle: updates.title } : d))
+      );
+    }
+
+    // 2. Persist on Express backend (local disk JSON + backend Firestore + documents.json)
+    let finalItem = updatedIncident;
+    try {
+      const res = await fetch(`/api/incidents/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...updates,
+          fullIncident: updatedIncident
+        })
+      });
+      const data = await res.json();
+      if (data.success && data.incident) {
+        finalItem = data.incident;
+        setIncidents(prev => {
+          const list = prev.map(item => (item.id === id ? finalItem : item));
           try {
             localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(list));
           } catch { }
           return list;
         });
         setSelectedIncident(finalItem);
-        showToast(`✓ Estado actualizado a "${newStatus.replace('_', ' ')}" y sincronizado en la nube.`);
-      } catch (err) {
-        console.error('Error updating status:', err);
       }
-    });
+    } catch (err) {
+      console.error('Error updating incident on server:', err);
+    }
+
+    // 3. Persist to Cloud Firestore (global collection + user collection) & linked repository docs
+    await saveIncidentToFirestore(finalItem, googleUser);
+    if (typeof updates.title === 'string' && updates.title.trim()) {
+      await syncIncidentTitleAcrossDocsInFirestore(id, finalItem.title);
+      showToast('✓ Nombre actualizado y sincronizado en matriz, nube y reportes.');
+    } else if (updates.status) {
+      showToast(`✓ Estado actualizado a "${updates.status.replace('_', ' ')}" y sincronizado en la nube.`);
+    } else {
+      showToast('✓ Novedad actualizada y sincronizada en todas las copias.');
+    }
   };
 
-  // Update editable incident fields (e.g., manual title edition)
-  const handleUpdateIncidentFields = async (id: string, updates: Partial<Incident>) => {
-    return new Promise<void>((resolve) => {
-      requireConsoleAuth('editar el título de la novedad', async () => {
-        try {
-          const target = incidents.find(i => i.id === id);
-          if (!target) {
-            resolve();
-            return;
-          }
+  // Update incident status or add follow-up note
+  const handleUpdateIncidentStatus = async (id: string, newStatus: IncidentStatus, followUpNoteText?: string) => {
+    const target = incidents.find(i => i.id === id) || (selectedIncident?.id === id ? selectedIncident : undefined);
+    if (!target) return;
 
-          const res = await fetch(`/api/incidents/${encodeURIComponent(id)}`, {
-            method: 'PUT',
-            headers: getAuthHeaders(),
-            body: JSON.stringify(updates)
-          });
-          if (res.status === 401) {
-            handleAuthExpired();
-            resolve();
-            return;
-          }
-          const data = await res.json();
-          if (!res.ok || !data.success) {
-            showToast(`⚠️ ${data.error || 'No se pudo actualizar la novedad.'}`);
-            resolve();
-            return;
-          }
-
-          const finalItem: Incident = data.incident || { ...target, ...updates };
-          saveIncidentToFirestore(finalItem, googleUser).catch(console.warn);
-
-          setIncidents(prev => {
-            const list = prev.map(item => item.id === id ? finalItem : item);
-            try {
-              localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(list));
-            } catch { }
-            return list;
-          });
-          setSelectedIncident(finalItem);
-          showToast('✓ Título de la novedad actualizado y respaldado en la nube.');
-        } catch (err) {
-          console.error('Error updating incident fields:', err);
-          showToast('⚠️ Error de conexión al actualizar el título.');
-        } finally {
-          resolve();
-        }
+    const followUps = [...(target.followUps || [])];
+    if (followUpNoteText) {
+      followUps.push({
+        id: `flw-${Date.now()}`,
+        date: new Date().toISOString(),
+        author: currentOperator.name,
+        note: followUpNoteText,
+        statusChange: newStatus
       });
-    });
+    }
+
+    await handleUpdateIncident(id, { status: newStatus, followUps });
   };
 
   // Add evidence image to incident
   const handleAddEvidenceImage = async (id: string, imageUrl: string) => {
-    requireConsoleAuth('adjuntar una foto de evidencia', async () => {
-      try {
-        const res = await fetch(`/api/incidents/${id}/evidence`, {
-          method: 'POST',
-          headers: getAuthHeaders(),
-          body: JSON.stringify({ imageUrl })
-        });
-        if (res.status === 401) {
-          handleAuthExpired();
-          return;
-        }
-        const data = await res.json();
-        if (data.success && data.incident) {
-          // Save to Firestore cloud
-          saveIncidentToFirestore(data.incident, googleUser).catch(console.warn);
+    try {
+      const res = await fetch(`/api/incidents/${encodeURIComponent(id)}/evidence`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ imageUrl })
+      });
+      const data = await res.json();
+      if (data.success && data.incident) {
+        await saveIncidentToFirestore(data.incident, googleUser);
 
-          setIncidents(prev => {
-            const list = prev.map(item => item.id === id ? data.incident : item);
-            try {
-              localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(list));
-            } catch { }
-            return list;
-          });
-          setSelectedIncident(data.incident);
-          showToast('✓ Captura de foto adjuntada y respaldada en la nube.');
-        }
-      } catch (err) {
-        console.error('Error attaching image:', err);
+        setIncidents(prev => {
+          const list = prev.map(item => item.id === id ? data.incident : item);
+          try {
+            localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(list));
+          } catch { }
+          return list;
+        });
+        setSelectedIncident(data.incident);
+        showToast('✓ Captura de foto adjuntada y respaldada en la nube.');
       }
-    });
+    } catch (err) {
+      console.error('Error attaching image:', err);
+    }
   };
 
-  // Import batch incidents analyzed by AI
-  const handleImportAIIncidents = async (importedItems: any[]) => {
-    requireConsoleAuth('importar novedades analizadas por IA', async () => {
-      try {
-        const res = await fetch('/api/incidents/batch', {
-          method: 'POST',
-          headers: getAuthHeaders(),
-          body: JSON.stringify({ items: importedItems })
-        });
-        if (res.status === 401) {
-          handleAuthExpired();
-          return;
-        }
-        const data = await res.json();
-        if (data.success) {
-          // Save directly to Firestore cloud
-          saveBatchIncidentsToFirestore(importedItems, googleUser).catch(console.warn);
-          await fetchIncidents();
-          setShowAIUploadModal(false);
-          showToast(`✨ Se importaron ${importedItems.length} novedades y se respaldaron en Google Cloud.`);
-        }
-      } catch (err) {
-        console.error('Error importing AI batch:', err);
-      }
-    });
-  };
-
-  // Import batch incidents from Excel Batch Importer
+  // Import batch incidents from Unified IA + Batch Importer
   const handleImportBatch = async (items: any[], keepExisting: boolean) => {
-    requireConsoleAuth('importar novedades masivas desde Excel', async () => {
+    try {
+      // 1. Send to backend first so normalized IDs/codes/urls are generated consistently
+      const res = await fetch('/api/incidents/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items, keepExisting })
+      });
+      const data = await res.json();
+      const updatedList: Incident[] = (data.success && Array.isArray(data.incidents))
+        ? data.incidents
+        : (keepExisting ? [...items, ...incidents] : items);
+
+      // 2. Persist synced records to Google Cloud Firestore
       try {
-        // 1. Send to backend first so guaranteed unique IDs are assigned
-        const res = await fetch('/api/incidents/batch', {
-          method: 'POST',
-          headers: getAuthHeaders(),
-          body: JSON.stringify({ items, keepExisting })
-        });
-        if (res.status === 401) {
-          handleAuthExpired();
-          return;
-        }
-        const data = await res.json();
-        const updatedList = deduplicateIncidents(
-          (data.success && Array.isArray(data.incidents))
-            ? data.incidents
-            : (keepExisting ? [...items, ...incidents] : items)
-        );
-
-        // 2. Persist newly assigned incidents to Google Cloud Firestore
-        try {
-          const itemsToSave = data.success && Array.isArray(data.incidents)
-            ? data.incidents.slice(0, items.length)
-            : updatedList;
-          await saveBatchIncidentsToFirestore(itemsToSave, googleUser);
-          console.log('[Firestore] Lote de novedades guardado con éxito en Firestore.');
-        } catch (fsErr) {
-          console.warn('[Firestore] Error guardando en Firestore:', fsErr);
-        }
-
-        setIncidents(updatedList);
-        try {
-          localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(updatedList));
-        } catch { }
-
-        showToast(`✓ Se importaron ${items.length} novedades (${keepExisting ? 'Historial conservado' : 'Reemplazo'}) y se respaldaron en Google Cloud.`);
-      } catch (err: any) {
-        console.error('Error importing batch:', err);
-        alert('Error de conexión al procesar el lote.');
+        await saveBatchIncidentsToFirestore(updatedList, googleUser);
+      } catch (fsErr) {
+        console.warn('[Firestore] Error guardando en Firestore:', fsErr);
       }
-    });
+
+      setIncidents(updatedList);
+      try {
+        localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(updatedList));
+      } catch { }
+
+      showToast(`✓ Se importaron ${items.length} novedades (${keepExisting ? 'Historial conservado' : 'Reemplazo'}) y se sincronizaron en la nube.`);
+    } catch (err: any) {
+      console.error('Error importing batch:', err);
+      alert('Error de conexión al procesar el lote.');
+    }
   };
 
   // Restore incidents from Google Drive or local snapshot
   const handleRestoreIncidents = async (restored: Incident[]) => {
-    requireConsoleAuth('restaurar un respaldo de novedades', async () => {
-      try {
-        const cleanRestored = deduplicateIncidents(restored);
-        const res = await fetch('/api/incidents/restore', {
-          method: 'POST',
-          headers: getAuthHeaders(),
-          body: JSON.stringify({ incidents: cleanRestored })
-        });
-        if (res.status === 401) {
-          handleAuthExpired();
-          return;
-        }
-        const data = await res.json();
-        if (data.success && Array.isArray(data.incidents)) {
-          const finalRestored = deduplicateIncidents(data.incidents);
-          setIncidents(finalRestored);
-          try {
-            localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(finalRestored));
-          } catch { }
-          showToast(`✓ Se restauraron ${finalRestored.length} novedades desde el respaldo.`);
-        }
-      } catch (err) {
-        console.error('Error restoring incidents:', err);
+    try {
+      const res = await fetch('/api/incidents/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ incidents: restored })
+      });
+      const data = await res.json();
+      if (data.success && Array.isArray(data.incidents)) {
+        await saveBatchIncidentsToFirestore(data.incidents, googleUser);
+        setIncidents(data.incidents);
+        try {
+          localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(data.incidents));
+        } catch { }
+        showToast(`✓ Se restauraron ${data.incidents.length} novedades desde el respaldo.`);
       }
-    });
+    } catch (err) {
+      console.error('Error restoring incidents:', err);
+    }
   };
 
   // Automatic backup to Google Drive if connected
@@ -721,16 +584,12 @@ export default function App() {
         currentOperator={currentOperator}
         googleUser={googleUser}
         onOpenOperatorModal={() => setShowOperatorModal(true)}
-        onOpenNewIncident={() => requireConsoleAuth('registrar una nueva novedad', () => setShowNewIncidentModal(true))}
-        onOpenAIUpload={() => requireConsoleAuth('cargar archivos con análisis IA', () => setShowAIUploadModal(true))}
-        onOpenExcelBatch={() => requireConsoleAuth('cargar un archivo Excel de novedades', () => setShowExcelBatchModal(true))}
-        onOpenGoogleWorkspace={() => {
-          if (googleUser) {
-            setShowGoogleWorkspaceModal(true);
-          } else {
-            requireConsoleAuth('iniciar sesión con Google Workspace', () => setShowGoogleWorkspaceModal(true));
-          }
+        onOpenNewIncident={() => setShowNewIncidentModal(true)}
+        onOpenUnifiedUpload={() => {
+          setDriveImportFile(null);
+          setShowUnifiedUploadModal(true);
         }}
+        onOpenGoogleWorkspace={() => setShowGoogleWorkspaceModal(true)}
         isGoogleConnected={Boolean(googleUser && googleAccessToken)}
         onExportData={handleExportExcel}
         onOpenExecutiveReport={() => setShowExecutiveReportModal(true)}
@@ -740,17 +599,6 @@ export default function App() {
         selectedMonth={selectedMonth}
         onChangeMonth={setSelectedMonth}
         months={MONTHS}
-        isConsoleAuthorized={Boolean(consoleToken)}
-        onToggleConsoleAuth={() => {
-          if (consoleToken) {
-            setConsoleToken(null);
-            showToast('🔒 Sesión de consola bloqueada nuevamente.');
-          } else {
-            requireConsoleAuth('autorizar cargas y modificaciones en la consola', () => {
-              showToast('🔓 Consola autorizada para cargas y edición.');
-            });
-          }
-        }}
       />
 
       {/* Main Container */}
@@ -784,20 +632,23 @@ export default function App() {
                     Plataforma lista para nuevos reportes de Tesalia CBC
                   </h2>
                   <p className="text-xs sm:text-sm text-slate-600 max-w-2xl leading-relaxed">
-                    Los reportes anteriores se han limpiado. Puedes subir tu nuevo documento en formato <strong>Word (.docx)</strong>, <strong>PDF</strong> o <strong>Excel</strong> para que la IA lo organice y distribuya en la matriz por sucursal y categoría.
+                    Los reportes anteriores se han limpiado. Puedes subir tu nuevo archivo en <strong>Excel (.xlsx) con fotos en celdas</strong>, <strong>Word (.docx)</strong> o <strong>PDF</strong> para extraer evidencias y clasificar automáticamente con IA.
                   </p>
                 </div>
 
                 <div className="flex items-center gap-3 shrink-0 flex-wrap justify-center">
                   <button
-                    onClick={() => requireConsoleAuth('subir un documento con IA', () => setShowAIUploadModal(true))}
-                    className="bg-slate-900 hover:bg-slate-800 text-white px-5 py-3 rounded-xl text-xs font-bold shadow-md hover:scale-[1.02] transition-all flex items-center gap-2"
+                    onClick={() => {
+                      setDriveImportFile(null);
+                      setShowUnifiedUploadModal(true);
+                    }}
+                    className="bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-700 hover:to-emerald-700 text-white px-5 py-3 rounded-xl text-xs font-bold shadow-md hover:scale-[1.02] transition-all flex items-center gap-2"
                   >
-                    <FileText className="w-4 h-4 text-teal-400" />
-                    <span>Subir Documento con IA</span>
+                    <Sparkles className="w-4 h-4 text-teal-100" />
+                    <span>Carga IA / Batch</span>
                   </button>
                   <button
-                    onClick={() => requireConsoleAuth('registrar una novedad manual', () => setShowNewIncidentModal(true))}
+                    onClick={() => setShowNewIncidentModal(true)}
                     className="bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 px-4 py-3 rounded-xl text-xs font-bold transition-all flex items-center gap-2"
                   >
                     <PlusCircle className="w-4 h-4 text-red-600" />
@@ -869,11 +720,8 @@ export default function App() {
             selectedBranch={selectedBranch}
             onRefresh={fetchDocuments}
             showToast={showToast}
-            consoleToken={consoleToken}
-            onRequireConsoleAuth={requireConsoleAuth}
-            onAuthError={handleAuthExpired}
             onIncidentCreated={(newIncident, updatedDoc) => {
-              setIncidents(prev => deduplicateIncidents([newIncident, ...prev]));
+              setIncidents(prev => [newIncident, ...prev]);
               setDocuments(prev => prev.map(d => d.id === updatedDoc.id ? updatedDoc : d));
               // Immediately switch to the novelty's section and branch
               setActiveModule('NOVEDADES');
@@ -888,17 +736,14 @@ export default function App() {
 
       </main>
 
-      {/* Simplified, Clean Floating Modal for Novedades with "¿QUÉ PASÓ?" & Foto / Captura */}
+      {/* Simplified, Clean Floating Modal for Novedades with "¿QUÉ PASÓ?", Name Editing & Foto / Captura */}
       <IncidentModal
         incident={selectedIncident}
         onClose={() => setSelectedIncident(null)}
-        onUpdateIncident={handleUpdateIncidentFields}
         onUpdateStatus={handleUpdateIncidentStatus}
+        onUpdateIncident={handleUpdateIncident}
         onAddEvidenceImage={handleAddEvidenceImage}
         onDeleteIncident={handleDeleteIncident}
-        consoleToken={consoleToken}
-        onRequireConsoleAuth={requireConsoleAuth}
-        onAuthError={handleAuthExpired}
       />
 
       {/* Manual Registration Modal for Console Operators */}
@@ -910,13 +755,17 @@ export default function App() {
         />
       )}
 
-      {/* AI Document Upload Modal (Word .docx, PDF, Excel, Images with Gemini) */}
-      {showAIUploadModal && (
-        <AIUploadModal
-          onClose={() => setShowAIUploadModal(false)}
-          onImportIncidents={handleImportAIIncidents}
-          consoleToken={consoleToken}
-          onAuthError={handleAuthExpired}
+      {/* Unified IA + Batch Upload Modal (Excel with Cell Photos + Word + PDF + Photos with Gemini) */}
+      {showUnifiedUploadModal && (
+        <UnifiedImportModal
+          onClose={() => {
+            setShowUnifiedUploadModal(false);
+            setDriveImportFile(null);
+          }}
+          onImportBatch={handleImportBatch}
+          onBackupToDrive={handleBackupToDrive}
+          hasDriveAccess={Boolean(googleUser && googleAccessToken)}
+          initialDriveFile={driveImportFile}
         />
       )}
 
@@ -932,7 +781,7 @@ export default function App() {
         />
       )}
 
-      {/* Clean Executive Report for Word and PDF */}
+      {/* Clean Executive Report for Word */}
       <ExecutiveReportModal
         isOpen={showExecutiveReportModal}
         onClose={() => setShowExecutiveReportModal(false)}
@@ -941,18 +790,6 @@ export default function App() {
         selectedMonth={selectedMonth}
         activeMainSection={activeMainSection}
       />
-
-      {/* Excel Batch Multi-Incident & Image Assignment Modal */}
-      {showExcelBatchModal && (
-        <ExcelBatchModal
-          onClose={() => setShowExcelBatchModal(false)}
-          onImportBatch={handleImportBatch}
-          onBackupToDrive={handleBackupToDrive}
-          hasDriveAccess={Boolean(googleUser && googleAccessToken)}
-          consoleToken={consoleToken}
-          onAuthError={handleAuthExpired}
-        />
-      )}
 
       {/* Google Workspace (Drive & Sheets) Modal */}
       {showGoogleWorkspaceModal && (
@@ -970,45 +807,66 @@ export default function App() {
             setGoogleAccessToken(null);
           }}
           onRestoreIncidents={handleRestoreIncidents}
-          onLoadExcelFromDrive={() => {
-            requireConsoleAuth('cargar Excel desde Google Drive', () => setShowExcelBatchModal(true));
+          onLoadExcelFromDrive={(buffer, fileName) => {
+            setDriveImportFile({ buffer, fileName });
+            setShowUnifiedUploadModal(true);
           }}
-          consoleToken={consoleToken}
-          onRequireConsoleAuth={requireConsoleAuth}
         />
       )}
 
-      {/* Console Access Authorization Modal */}
-      <ConsoleAuthModal
-        isOpen={showConsoleAuthModal}
-        actionDescription={authActionLabel}
-        onClose={() => {
-          setShowConsoleAuthModal(false);
-          pendingAuthActionRef.current = null;
-        }}
-        onAuthenticated={(token) => {
-          setConsoleToken(token);
-          setShowConsoleAuthModal(false);
-          showToast('🔓 Sesión de consola autorizada correctamente.');
-          const nextAction = pendingAuthActionRef.current;
-          pendingAuthActionRef.current = null;
-          if (nextAction) nextAction();
-        }}
-      />
+      {/* Unified AI Assistant Floating Button */}
+      <button
+        onClick={() => setShowAIChatDrawer(true)}
+        className="fixed bottom-6 right-6 z-40 bg-gradient-to-r from-red-600 via-red-500 to-amber-600 hover:from-red-700 hover:to-amber-700 text-white p-3.5 sm:px-4 sm:py-3 rounded-2xl shadow-xl hover:shadow-2xl flex items-center gap-2.5 transition-all hover:scale-105 active:scale-95 border border-white/20 group ring-4 ring-red-500/20"
+        title="Abrir Asistente Virtual IA (Control y Modificación en Tiempo Real)"
+      >
+        <div className="relative">
+          <Bot className="w-5 h-5 text-white animate-pulse" />
+          <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-emerald-400 rounded-full border-2 border-red-600"></span>
+        </div>
+        <div className="hidden sm:flex flex-col text-left">
+          <span className="text-xs font-black leading-tight tracking-tight">Asistente Virtual IA</span>
+          <span className="text-[10px] text-amber-200 font-bold">⚡ Control en Tiempo Real</span>
+        </div>
+      </button>
 
-      {/* Digital Assistant Mascot Widget (Clippy Liderman) */}
-      <ClippyWidget
-        incidents={incidents}
-        documents={documents}
-        selectedBranch={selectedBranch}
-        selectedMonth={selectedMonth}
-        onOpenExecutiveReport={() => setShowExecutiveReportModal(true)}
-        onOpenNewIncident={() => requireConsoleAuth('registrar una nueva novedad', () => setShowNewIncidentModal(true))}
-        onOpenExcelBatch={() => requireConsoleAuth('cargar un archivo Excel de novedades', () => setShowExcelBatchModal(true))}
+      {/* AI Chat Assistant Drawer */}
+      <AIChatDrawer
+        isOpen={showAIChatDrawer}
+        onClose={() => setShowAIChatDrawer(false)}
         onNavigateToDrive={() => setActiveModule('DRIVE')}
         onNavigateToMatrix={() => setActiveModule('NOVEDADES')}
-        incidentsCount={incidents.length}
-        documentsCount={documents.length}
+        onPlatformModified={(data) => {
+          if (data.updatedIncidents) {
+            setIncidents(data.updatedIncidents);
+          }
+          if (data.updatedDocuments) {
+            setDocuments(data.updatedDocuments);
+          }
+          if (data.executedActions && data.executedActions.length > 0) {
+            data.executedActions.forEach((act: any) => {
+              if (act.type === 'NAVIGATE_UI' && act.payload) {
+                if (act.payload.activeModule) setActiveModule(act.payload.activeModule);
+                if (act.payload.activeMainSection) setActiveMainSection(act.payload.activeMainSection);
+                if (act.payload.activeViewMode) setActiveViewMode(act.payload.activeViewMode);
+                if (act.payload.selectedBranch) setSelectedBranch(act.payload.selectedBranch);
+                if (act.payload.selectedMonth) setSelectedMonth(act.payload.selectedMonth);
+                if (act.payload.openIncidentId && data.updatedIncidents) {
+                  const match = data.updatedIncidents.find((i: any) => i.id === act.payload.openIncidentId);
+                  if (match) setSelectedIncident(match);
+                }
+              }
+              if (act.type === 'CREATE_INCIDENT' && act.incident) {
+                setActiveModule('NOVEDADES');
+                setActiveMainSection(act.incident.mainSection);
+                setSelectedBranch('TODAS');
+                if (act.incident.month) setSelectedMonth(act.incident.month);
+                setSelectedIncident(act.incident);
+              }
+            });
+            showToast('⚡ Modificación realizada en tiempo real por el Asistente');
+          }
+        }}
       />
 
       {/* Footer */}

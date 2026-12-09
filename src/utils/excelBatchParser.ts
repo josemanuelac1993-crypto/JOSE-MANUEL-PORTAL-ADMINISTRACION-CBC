@@ -28,6 +28,13 @@ export interface ParsedBatchRow {
   actionsTaken?: string;
   involved?: string;
   evidenceImages: string[];
+  rawArea?: string;
+  rawTipo?: string;
+  rawNT?: string;
+  rawSeccion?: string;
+  rawItem?: string;
+  rawUnidad?: string;
+  aiClassified?: boolean;
 }
 
 // Exact taxonomy lookup by TIPO and NT as defined in Tesalia CBC / Liderman matrices
@@ -323,7 +330,19 @@ export function parseExcelWorkbookToIncidents(
 
   workbook.SheetNames.forEach((sheetName) => {
     const sheet = workbook.Sheets[sheetName];
-    const rawData = XLSX.utils.sheet_to_json<any[]>(sheet, { header: 1, blankrows: false });
+    if (!sheet) return;
+    let rangeOpt: XLSX.Range | undefined = undefined;
+    if (sheet['!ref']) {
+      const decoded = XLSX.utils.decode_range(sheet['!ref']);
+      decoded.s.r = 0; // Guarantee index r === 0-based Excel worksheet row
+      rangeOpt = decoded;
+    }
+    const rawData = XLSX.utils.sheet_to_json<any[]>(sheet, {
+      header: 1,
+      blankrows: true,
+      defval: '',
+      ...(rangeOpt ? { range: rangeOpt } : {}),
+    });
     if (!rawData || rawData.length < 2) return;
 
     // Detect Sheet-level metadata (e.g. LUGAR Y FECHA, OPERADOR, CLIENTE, MES)
@@ -333,7 +352,7 @@ export function parseExcelWorkbookToIncidents(
     let sheetYear: number = currentYear;
     let sheetOperador: string | null = null;
 
-    for (let r = 0; r < Math.min(8, rawData.length); r++) {
+    for (let r = 0; r < Math.min(12, rawData.length); r++) {
       const row = rawData[r];
       if (!Array.isArray(row)) continue;
       const rowText = row.map(c => String(c || '')).join(' ');
@@ -357,9 +376,9 @@ export function parseExcelWorkbookToIncidents(
       if (opMatch) sheetOperador = opMatch[1].trim();
     }
 
-    // Detect Header Row
+    // Detect Header Row (scanning up to first 20 rows since blankrows are preserved)
     let headerRowIndex = -1;
-    for (let r = 0; r < Math.min(10, rawData.length); r++) {
+    for (let r = 0; r < Math.min(20, rawData.length); r++) {
       const row = rawData[r];
       if (!Array.isArray(row)) continue;
       const rowStrings = row.map(c => String(c || '').trim().toLowerCase());
@@ -411,6 +430,9 @@ export function parseExcelWorkbookToIncidents(
     const informaCol = findCol(['informa', 'operador', 'reporta', 'guardia', 'responsable']);
     const accionCol = findCol(['acción adoptada', 'accion adoptada', 'accion', 'acciones']);
 
+    const sheetStartIdx = parsedRows.length;
+    const sheetRowIndices: number[] = [];
+
     // Parse data rows
     for (let r = headerRowIndex + 1; r < rawData.length; r++) {
       const row = rawData[r];
@@ -424,7 +446,7 @@ export function parseExcelWorkbookToIncidents(
       const rawHora = horaCol >= 0 ? row[horaCol] : null;
       const rawArea = areaCol >= 0 ? String(row[areaCol] || '').trim() : '';
       const rawPiso = pisoCol >= 0 ? String(row[pisoCol] || '').trim() : '';
-      const rawNT = ntCol >= 0 ? row[ntCol] : '';
+      const rawNT = ntCol >= 0 ? String(row[ntCol] ?? '').trim() : '';
       const rawTipo = tipoCol >= 0 ? String(row[tipoCol] || '').trim() : '';
       const rawDesc = descCol >= 0 ? String(row[descCol] || '').trim() : '';
       const rawSeguimiento = seguimientoCol >= 0 ? String(row[seguimientoCol] || '').trim().toUpperCase() : '';
@@ -434,8 +456,9 @@ export function parseExcelWorkbookToIncidents(
       const rawInforma = informaCol >= 0 ? String(row[informaCol] || '').trim() : '';
       const rawAccion = accionCol >= 0 ? String(row[accionCol] || '').trim() : '';
 
-      // Skip row if empty
-      if (!rawDesc && !rawArea && !rawTipo && !rawUnidad && !rawLocalidad) continue;
+      // Skip row if empty (avoiding phantom rows that only have template placeholder text)
+      const hasRealContent = Boolean(rawDesc || rawArea || rawTipo || rawItem || (rawUnidad && rawDia));
+      if (!hasRealContent) continue;
 
       // Resolve branch from Unidad, Localidad, or Sheet metadata
       const branchText = rawUnidad || rawLocalidad || sheetCliente || sheetName;
@@ -472,12 +495,10 @@ export function parseExcelWorkbookToIncidents(
             let m = 0;
             let d = 1;
             if (parts[0].length === 4) {
-              // YYYY-MM-DD or YYYY/MM/DD
               y = parseInt(parts[0], 10);
               m = parseInt(parts[1], 10) - 1;
               d = parseInt(parts[2], 10);
             } else {
-              // DD/MM/YYYY or DD-MM-YYYY
               d = parseInt(parts[0], 10);
               m = parseInt(parts[1], 10) - 1;
               y = parseInt(parts[2], 10);
@@ -501,7 +522,7 @@ export function parseExcelWorkbookToIncidents(
       }
 
       // Resolve time
-      if (rawHora !== null && rawHora !== undefined) {
+      if (rawHora !== null && rawHora !== undefined && rawHora !== '') {
         if (typeof rawHora === 'string') {
           const timeStr = rawHora.trim().toLowerCase();
           const isPM = timeStr.includes('pm') || timeStr.includes('p.m.') || timeStr.includes('p. m.');
@@ -532,11 +553,10 @@ export function parseExcelWorkbookToIncidents(
         }
       }
 
-      // Create DATE IN LOCAL SYSTEM TIME
       const safeDay = Math.min(Math.max(1, dayNum), 31);
       const incidentDate = new Date(yearNum, monthIdx, safeDay, hours, minutes, seconds);
 
-      // Resolve exact taxonomy (honoring direct dropdown selection if present)
+      // Resolve taxonomy fallback (will be refined by Gemini AI in unified modal)
       const taxonomy = resolveTaxonomyFromReport(rawTipo || rawSeccion, rawNT, rawDesc, rawItem, rawSeccion);
 
       // Specific Location
@@ -554,29 +574,21 @@ export function parseExcelWorkbookToIncidents(
         status = 'REPORTADO_LEGIO';
       }
 
-      // Title
+      // Initial fallback title (subsequently improved by Gemini AI)
       let title = taxonomy.item;
       if (rawDesc) {
         const cleanDesc = rawDesc.replace(/^buenas noches[.,\s]*/i, '').replace(/^estimado[^:\n]+[:\n]*/i, '').trim();
         const firstSentence = cleanDesc.split(/[.\n]/)[0]?.trim();
-        title = firstSentence && firstSentence.length > 10 && firstSentence.length < 70 
-          ? firstSentence 
+        title = firstSentence && firstSentence.length > 10 && firstSentence.length < 70
+          ? firstSentence
           : `${taxonomy.item} - ${rawArea || matchedBranch}`;
       }
 
-      // Operator Name
       const operatorName = rawInforma || sheetOperador || 'Operador Liderman / Consola';
 
-      // 🎯 EXACT ROW IMAGE ANCHORING:
-      // Match any image that is anchored to THIS exact row in this sheet
-      const rowImages = extractedImages.filter(img => 
-        (img.sheetName === sheetName || !img.sheetName) &&
-        img.isAnchoredToRow &&
-        (img.rowIndex === r || (img.rowIndex !== undefined && Math.abs(img.rowIndex - r) <= 1))
-      ).map(img => img.dataUrl);
-
+      sheetRowIndices.push(r);
       parsedRows.push({
-        tempId: `row-${sheetName}-${r}-${Date.now()}`,
+        tempId: `row-${sheetName}-${r}-${Date.now()}-${parsedRows.length}`,
         selected: true,
         rowNumber: r + 1,
         sheetName,
@@ -594,13 +606,56 @@ export function parseExcelWorkbookToIncidents(
         year: yearNum,
         severity: taxonomy.item.includes('CORTE') || taxonomy.item.includes('ROBO') ? 'ALTA' : 'MEDIA',
         status,
-        reportedToLegio: false,
-        cctvCaseResolved: rowImages.length > 0,
+        reportedToLegio: status === 'REPORTADO_LEGIO',
+        cctvCaseResolved: false,
         operatorName,
         actionsTaken: rawAccion || rawSeguimiento || '',
         involved: rawInvolucrado,
-        evidenceImages: rowImages,
+        evidenceImages: [],
+        rawArea,
+        rawTipo,
+        rawNT,
+        rawSeccion,
+        rawItem,
+        rawUnidad: branchText,
+        aiClassified: false,
       });
+    }
+
+    // Two-pass exact image anchoring for this sheet so every cell photo lands on its exact row
+    const sheetAnchored = extractedImages.filter(
+      img => img.isAnchoredToRow && (img.sheetName === sheetName || !img.sheetName)
+    );
+    const claimedImageIds = new Set<string>();
+
+    // Pass 1: Exact rowIndex === r match (highest precision)
+    for (let i = sheetStartIdx; i < parsedRows.length; i++) {
+      const r = sheetRowIndices[i - sheetStartIdx];
+      const exactMatches = sheetAnchored.filter(
+        img => !claimedImageIds.has(img.id) && img.rowIndex === r
+      );
+      if (exactMatches.length > 0) {
+        exactMatches.forEach(img => claimedImageIds.add(img.id));
+        parsedRows[i].evidenceImages.push(...exactMatches.map(m => m.dataUrl));
+        parsedRows[i].cctvCaseResolved = true;
+      }
+    }
+
+    // Pass 2: Any remaining unclaimed anchored images (e.g. top border overlapped into r-1 or spanning r..toRowIndex)
+    for (let i = sheetStartIdx; i < parsedRows.length; i++) {
+      const r = sheetRowIndices[i - sheetStartIdx];
+      const rangeOrNearby = sheetAnchored.filter(img => {
+        if (claimedImageIds.has(img.id) || img.rowIndex === undefined) return false;
+        const from = img.rowIndex;
+        const to = img.toRowIndex ?? from;
+        if (r >= from && r <= to) return true;
+        return Math.abs(from - r) <= 1;
+      });
+      if (rangeOrNearby.length > 0) {
+        rangeOrNearby.forEach(img => claimedImageIds.add(img.id));
+        parsedRows[i].evidenceImages.push(...rangeOrNearby.map(m => m.dataUrl));
+        parsedRows[i].cctvCaseResolved = true;
+      }
     }
   });
 

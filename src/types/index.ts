@@ -71,9 +71,10 @@ export interface Incident {
   evidenceImages?: string[];
   sourceDocument?: {
     name: string;
-    type: 'PDF' | 'EXCEL' | 'IMAGEN' | 'MANUAL';
+    type: 'PDF' | 'EXCEL' | 'WORD' | 'IMAGEN' | 'MANUAL';
     analyzedByAI: boolean;
   };
+  updatedAt?: string;
   followUps?: FollowUpNote[];
 }
 
