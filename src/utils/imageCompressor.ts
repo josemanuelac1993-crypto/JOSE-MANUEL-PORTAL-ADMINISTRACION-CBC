@@ -5,9 +5,9 @@
  */
 export function compressImageFile(
   file: File,
-  maxWidth = 1280,
-  maxHeight = 1280,
-  quality = 0.80
+  maxWidth = 960,
+  maxHeight = 960,
+  quality = 0.72
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     // If SVG or non-image, fallback to raw data URL
@@ -35,9 +35,9 @@ export function compressImageFile(
  */
 export function compressDataUrl(
   dataUrl: string,
-  maxWidth = 1280,
-  maxHeight = 1280,
-  quality = 0.80
+  maxWidth = 960,
+  maxHeight = 960,
+  quality = 0.72
 ): Promise<string> {
   return new Promise((resolve) => {
     if (typeof window === 'undefined' || !dataUrl || !dataUrl.startsWith('data:image/') || dataUrl.startsWith('data:image/svg')) {

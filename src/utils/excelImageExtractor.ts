@@ -88,7 +88,7 @@ export async function extractImagesFromExcel(
       const rawBase64 = await zipEntry.async('base64');
       const base64Data = rawBase64.replace(/\s/g, '');
       const rawDataUrl = `data:${mimeType};base64,${base64Data}`;
-      const dataUrl = await compressDataUrl(rawDataUrl, 1280, 1280, 0.82);
+      const dataUrl = await compressDataUrl(rawDataUrl, 960, 960, 0.72);
       const cleanName = fileName.split('/').pop() || 'imagen.jpg';
 
       mediaMap[fileName.toLowerCase()] = { mimeType: 'image/jpeg', dataUrl, cleanName };
@@ -344,7 +344,7 @@ export async function extractImagesFromDocx(fileBuffer: ArrayBuffer): Promise<Ex
       const rawBase64 = await zipEntry.async('base64');
       const base64Data = rawBase64.replace(/\s/g, '');
       const rawDataUrl = `data:${mimeType};base64,${base64Data}`;
-      const dataUrl = await compressDataUrl(rawDataUrl, 1280, 1280, 0.82);
+      const dataUrl = await compressDataUrl(rawDataUrl, 960, 960, 0.72);
       const cleanName = fileName.split('/').pop() || `word-img-${idx + 1}.jpg`;
 
       images.push({

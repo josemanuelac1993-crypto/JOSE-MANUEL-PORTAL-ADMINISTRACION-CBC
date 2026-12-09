@@ -20,7 +20,7 @@ import { NewIncidentModal } from './components/NewIncidentModal';
 import { UnifiedImportModal } from './components/UnifiedImportModal';
 import { OperatorSwitchModal } from './components/OperatorSwitchModal';
 import { DocumentDriveView } from './components/DocumentDriveView';
-import { AIChatDrawer } from './components/AIChatDrawer';
+import { ClippitOrnament } from './components/ClippitOrnament';
 import { ExecutiveReportModal } from './components/ExecutiveReportModal';
 import { GoogleWorkspaceModal } from './components/GoogleWorkspaceModal';
 import { EcuadorCornerFlag } from './components/EcuadorCornerFlag';
@@ -30,15 +30,17 @@ import { saveIncidentsBackupToDrive } from './services/googleDriveService';
 import { 
   validateFirestoreConnection,
   fetchIncidentsFromFirestore,
+  fetchMatrixMetaFromFirestore,
+  normalizeIncidentForStorage,
   saveIncidentToFirestore,
+  updateIncidentFieldsInFirestore,
   saveBatchIncidentsToFirestore,
   deleteIncidentFromFirestore,
-  subscribeToIncidents,
   fetchFoldersFromFirestore,
-  saveFoldersToFirestore,
   fetchDocumentsFromFirestore,
-  saveDocumentToFirestore,
-  syncIncidentTitleAcrossDocsInFirestore
+  syncIncidentTitleAcrossDocsInFirestore,
+  FIRESTORE_UPGRADE_URL,
+  isFirestoreQuotaExhausted
 } from './services/firestoreService';
 import { 
   Loader2, 
@@ -46,16 +48,14 @@ import {
   CheckCircle,
   Sparkles,
   PlusCircle,
-  FileText,
-  Bot
+  FileText
 } from 'lucide-react';
 
 export default function App() {
-  // Clear all previous caches to guarantee 100% clean startup
+  // Clean legacy obsolete cache keys only
   useEffect(() => {
     try {
       localStorage.removeItem('liderman_incidents_cache');
-      localStorage.removeItem('liderman_incidents_cache_v2');
       localStorage.removeItem('liderman_incidents_clean_v3');
     } catch {}
   }, []);
@@ -65,6 +65,7 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [quotaWarning, setQuotaWarning] = useState(false);
 
   // Active User / Operator
   const [currentOperator, setCurrentOperator] = useState<Operator>(OPERATOR_PROFILES[0]); // José Manuel Arguello Coloma
@@ -122,7 +123,6 @@ export default function App() {
   const [showUnifiedUploadModal, setShowUnifiedUploadModal] = useState(false);
   const [driveImportFile, setDriveImportFile] = useState<{ buffer: ArrayBuffer; fileName: string } | null>(null);
   const [showOperatorModal, setShowOperatorModal] = useState(false);
-  const [showAIChatDrawer, setShowAIChatDrawer] = useState(false);
   const [showExecutiveReportModal, setShowExecutiveReportModal] = useState(false);
   const [showGoogleWorkspaceModal, setShowGoogleWorkspaceModal] = useState(false);
 
@@ -148,11 +148,16 @@ export default function App() {
   const fetchIncidents = async () => {
     try {
       setLoading(true);
-      
-      // 1. Fetch from Firestore (Direct Cloud Persistence)
+      setErrorMessage(null);
+
+      // 1. Fetch from Firestore (Shared Cross-Machine Cloud Persistence)
       let cloudIncidents: Incident[] = [];
+      let matrixMeta: { updatedAt?: string; count?: number; mode?: string } | null = null;
       try {
-        cloudIncidents = await fetchIncidentsFromFirestore();
+        [cloudIncidents, matrixMeta] = await Promise.all([
+          fetchIncidentsFromFirestore(),
+          fetchMatrixMetaFromFirestore(),
+        ]);
       } catch (fsErr) {
         console.warn('[Firestore] Error al cargar desde Firestore:', fsErr);
       }
@@ -161,37 +166,65 @@ export default function App() {
       let serverIncidents: Incident[] = [];
       try {
         const res = await fetch('/api/incidents');
-        const data = await res.json();
-        if (data.success && Array.isArray(data.incidents)) {
-          serverIncidents = data.incidents;
+        if (res.ok) {
+          const data = await res.json();
+          if (data.success && Array.isArray(data.incidents)) {
+            serverIncidents = data.incidents;
+          }
         }
       } catch (srvErr) {
         console.warn('[Backend] Error al cargar desde API:', srvErr);
       }
 
-      // Choose most complete dataset
-      const masterList = cloudIncidents.length >= serverIncidents.length ? cloudIncidents : serverIncidents;
-
-      if (masterList.length > 0) {
-        setIncidents(masterList);
-        try {
-          localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(masterList));
-        } catch { }
-
-        // Sync missing side
-        if (cloudIncidents.length > 0 && serverIncidents.length === 0) {
-          fetch('/api/incidents/batch', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ items: cloudIncidents })
-          }).catch(() => {});
-        } else if (serverIncidents.length > 0 && cloudIncidents.length === 0) {
-          saveBatchIncidentsToFirestore(serverIncidents, googleUser).catch(() => {});
+      const getLatestUpdateMs = (list: Incident[]): number => {
+        let maxMs = 0;
+        for (const inc of list) {
+          const t = Date.parse(inc.updatedAt || inc.timestamp || '');
+          if (!isNaN(t) && t > maxMs) maxMs = t;
         }
+        return maxMs;
+      };
+
+      const cloudMaxMs = Math.max(
+        getLatestUpdateMs(cloudIncidents),
+        matrixMeta?.updatedAt ? Date.parse(matrixMeta.updatedAt) || 0 : 0
+      );
+      const serverMaxMs = getLatestUpdateMs(serverIncidents);
+
+      let masterList: Incident[] = [];
+      if (cloudIncidents.length === 0 && matrixMeta?.mode === 'CLEAR') {
+        masterList = [];
+      } else if (cloudIncidents.length > 0 && serverIncidents.length > 0) {
+        // Prefer Firestore when it was explicitly replaced, is newer, or matches/exceeds size
+        const preferCloud =
+          matrixMeta?.mode === 'REPLACE' ||
+          cloudMaxMs >= serverMaxMs ||
+          cloudIncidents.length >= serverIncidents.length;
+        masterList = preferCloud ? cloudIncidents : serverIncidents;
+      } else if (cloudIncidents.length > 0) {
+        masterList = cloudIncidents;
+      } else if (serverIncidents.length > 0) {
+        masterList = serverIncidents;
       } else {
-        // Start completely clean with 0 incidents as requested
-        setIncidents([]);
+        try {
+          const cached = localStorage.getItem('liderman_incidents_cache_v2');
+          if (cached) {
+            const parsed = JSON.parse(cached);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              masterList = parsed;
+            }
+          }
+        } catch {}
       }
+
+      if (isFirestoreQuotaExhausted()) {
+        setQuotaWarning(true);
+      }
+
+      setIncidents(masterList);
+      try {
+        localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(masterList));
+      } catch {}
     } catch (err: any) {
       console.error('Error fetching incidents:', err);
       setErrorMessage('No se pudieron sincronizar los datos de la nube. Verifique su conexión.');
@@ -200,31 +233,12 @@ export default function App() {
     }
   };
 
-  // Realtime subscription to Firestore changes
-  useEffect(() => {
-    const unsubscribe = subscribeToIncidents(
-      (cloudList) => {
-        if (Array.isArray(cloudList) && cloudList.length > 0) {
-          setIncidents(cloudList);
-          try {
-            localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(cloudList));
-          } catch { }
-        }
-      },
-      (err) => console.warn('[Realtime Firestore] Info en sincronización:', err)
-    );
-    return () => {
-      if (typeof unsubscribe === 'function') unsubscribe();
-    };
-  }, []);
-
   // Initialize Firebase Auth listener once on mount without repetitive toasts
   useEffect(() => {
     const unsubscribe = initAuth(
       async (user, token) => {
         setGoogleUser(user);
         setGoogleAccessToken(token);
-        // Visual indicator handled via blinking status light beside session button
       },
       () => {
         setGoogleUser(null);
@@ -246,13 +260,12 @@ export default function App() {
       if (cloudFolders.length > 0) setFolders(cloudFolders);
       if (cloudDocs.length > 0) setDocuments(cloudDocs);
 
-      // 2. Fetch from backend as fallback / mirror
+      // 2. Fetch from backend as fallback
       const res = await fetch('/api/documents');
       const data = await res.json();
       if (data.success) {
         if (cloudFolders.length === 0 && data.folders?.length > 0) {
           setFolders(data.folders);
-          saveFoldersToFirestore(data.folders).catch(() => {});
         }
         if (cloudDocs.length === 0 && data.documents?.length > 0) {
           setDocuments(data.documents);
@@ -276,15 +289,18 @@ export default function App() {
   // Delete incident from server, Firestore, and local state
   const handleDeleteIncident = async (id: string) => {
     try {
-      // 1. Delete in Firestore cloud
-      deleteIncidentFromFirestore(id, googleUser).catch(console.warn);
-
-      // 2. Delete on backend
       const res = await fetch(`/api/incidents/${encodeURIComponent(id)}`, {
         method: 'DELETE'
       });
       const data = await res.json();
       if (data.success) {
+        if (data.quotaExceeded) {
+          setQuotaWarning(true);
+        } else if (!data.cloudSynced) {
+          const fsDel = await deleteIncidentFromFirestore(id);
+          if (fsDel.quotaExceeded) setQuotaWarning(true);
+        }
+
         setIncidents(prev => {
           const updated = prev.filter(i => i.id !== id);
           try {
@@ -295,7 +311,11 @@ export default function App() {
         if (selectedIncident?.id === id) {
           setSelectedIncident(null);
         }
-        showToast(`✓ Registro #${id} eliminado correctamente de la nube.`);
+        showToast(
+          data.quotaExceeded
+            ? `✓ Registro #${id} eliminado localmente (cuota nube agotada por hoy).`
+            : `✓ Registro #${id} eliminado correctamente.`
+        );
       } else {
         alert(data.error || 'No se pudo eliminar el registro.');
       }
@@ -316,9 +336,13 @@ export default function App() {
       const data = await res.json();
       if (data.success && data.incident) {
         const fullIncident = data.incident;
+        let quotaHit = Boolean(data.quotaExceeded);
 
-        // Save to Firestore cloud
-        saveIncidentToFirestore(fullIncident, googleUser).catch(console.warn);
+        if (!data.cloudSynced && !quotaHit) {
+          const fsRes = await saveIncidentToFirestore(fullIncident, googleUser);
+          if (fsRes.quotaExceeded) quotaHit = true;
+        }
+        if (quotaHit) setQuotaWarning(true);
 
         setIncidents(prev => {
           const updated = [fullIncident, ...prev];
@@ -328,7 +352,11 @@ export default function App() {
           return updated;
         });
         setShowNewIncidentModal(false);
-        showToast(`✓ Novedad ${fullIncident.id} registrada y respaldada en Google Cloud.`);
+        showToast(
+          quotaHit
+            ? `✓ Novedad ${fullIncident.id} guardada en consola (cuota diaria de Firestore agotada).`
+            : `✓ Novedad ${fullIncident.id} registrada y respaldada en la nube.`
+        );
         setSelectedIncident(fullIncident);
       } else {
         alert(data.error || 'Error al guardar la novedad');
@@ -339,7 +367,7 @@ export default function App() {
     }
   };
 
-  // Unified incident updater (title/name, status, followUps, details) synced across ALL layers
+  // Unified incident updater (title/name, status, followUps, details) synced across layers without double-writing images
   const handleUpdateIncident = async (id: string, updates: Partial<Incident>) => {
     const target = incidents.find(i => i.id === id) || (selectedIncident?.id === id ? selectedIncident : undefined);
     if (!target) return;
@@ -366,8 +394,10 @@ export default function App() {
       );
     }
 
-    // 2. Persist on Express backend (local disk JSON + backend Firestore + documents.json)
+    // 2. Persist on backend (handles local disk JSON + partial Firestore update)
     let finalItem = updatedIncident;
+    let backendCloudSynced = false;
+    let quotaHit = false;
     try {
       const res = await fetch(`/api/incidents/${encodeURIComponent(id)}`, {
         method: 'PUT',
@@ -380,6 +410,8 @@ export default function App() {
       const data = await res.json();
       if (data.success && data.incident) {
         finalItem = data.incident;
+        backendCloudSynced = Boolean(data.cloudSynced);
+        quotaHit = Boolean(data.quotaExceeded);
         setIncidents(prev => {
           const list = prev.map(item => (item.id === id ? finalItem : item));
           try {
@@ -393,15 +425,22 @@ export default function App() {
       console.error('Error updating incident on server:', err);
     }
 
-    // 3. Persist to Cloud Firestore (global collection + user collection) & linked repository docs
-    await saveIncidentToFirestore(finalItem, googleUser);
+    // 3. Only write from client Firestore if backend did NOT already sync it (avoids 2x writes)
+    if (!backendCloudSynced && !quotaHit) {
+      const fsRes = await updateIncidentFieldsInFirestore(id, updates);
+      if (fsRes.quotaExceeded) quotaHit = true;
+      if (typeof updates.title === 'string' && updates.title.trim() && !quotaHit) {
+        await syncIncidentTitleAcrossDocsInFirestore(id, finalItem.title);
+      }
+    }
+    if (quotaHit) setQuotaWarning(true);
+
     if (typeof updates.title === 'string' && updates.title.trim()) {
-      await syncIncidentTitleAcrossDocsInFirestore(id, finalItem.title);
-      showToast('✓ Nombre actualizado y sincronizado en matriz, nube y reportes.');
+      showToast(quotaHit ? '✓ Nombre actualizado localmente (cuota nube agotada).' : '✓ Nombre actualizado y sincronizado.');
     } else if (updates.status) {
-      showToast(`✓ Estado actualizado a "${updates.status.replace('_', ' ')}" y sincronizado en la nube.`);
+      showToast(`✓ Estado actualizado a "${updates.status.replace('_', ' ')}".`);
     } else {
-      showToast('✓ Novedad actualizada y sincronizada en todas las copias.');
+      showToast('✓ Novedad actualizada correctamente.');
     }
   };
 
@@ -434,7 +473,14 @@ export default function App() {
       });
       const data = await res.json();
       if (data.success && data.incident) {
-        await saveIncidentToFirestore(data.incident, googleUser);
+        let quotaHit = Boolean(data.quotaExceeded);
+        if (!data.cloudSynced && !quotaHit) {
+          const fsRes = await updateIncidentFieldsInFirestore(id, {
+            evidenceImages: data.incident.evidenceImages
+          });
+          if (fsRes.quotaExceeded) quotaHit = true;
+        }
+        if (quotaHit) setQuotaWarning(true);
 
         setIncidents(prev => {
           const list = prev.map(item => item.id === id ? data.incident : item);
@@ -444,62 +490,206 @@ export default function App() {
           return list;
         });
         setSelectedIncident(data.incident);
-        showToast('✓ Captura de foto adjuntada y respaldada en la nube.');
+        showToast(
+          quotaHit
+            ? '✓ Foto guardada localmente (cuota nube agotada por hoy).'
+            : '✓ Captura de foto adjuntada y respaldada en la nube.'
+        );
       }
     } catch (err) {
       console.error('Error attaching image:', err);
     }
   };
 
-  // Import batch incidents from Unified IA + Batch Importer
+  // Import batch incidents from Unified IA + Batch Importer (safe across any machine & Vercel 4.5MB limit, zero double writes)
   const handleImportBatch = async (items: any[], keepExisting: boolean) => {
     try {
-      // 1. Send to backend first so normalized IDs/codes/urls are generated consistently
-      const res = await fetch('/api/incidents/batch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ items, keepExisting })
-      });
-      const data = await res.json();
-      const updatedList: Incident[] = (data.success && Array.isArray(data.incidents))
-        ? data.incidents
-        : (keepExisting ? [...items, ...incidents] : items);
-
-      // 2. Persist synced records to Google Cloud Firestore
-      try {
-        await saveBatchIncidentsToFirestore(updatedList, googleUser);
-      } catch (fsErr) {
-        console.warn('[Firestore] Error guardando en Firestore:', fsErr);
+      const nowIso = new Date().toISOString();
+      const usedIds = new Set<string>(keepExisting ? incidents.map((i) => i.id) : []);
+      let nextNum = keepExisting ? incidents.length + 1 : 1;
+      for (const existing of keepExisting ? incidents : []) {
+        const match = typeof existing?.id === 'string' && existing.id.match(/^NOV-\d{4}-(\d+)$/);
+        if (match) {
+          const n = parseInt(match[1], 10);
+          if (!isNaN(n) && n >= nextNum) nextNum = n + 1;
+        }
       }
+
+      const preparedItems: Incident[] = items.map((raw, idx) => {
+        let assignedId = typeof raw?.id === 'string' && raw.id.trim() ? raw.id.trim() : '';
+        if (!assignedId || (keepExisting && usedIds.has(assignedId))) {
+          while (usedIds.has(`NOV-2026-${String(nextNum).padStart(3, '0')}`)) {
+            nextNum++;
+          }
+          assignedId = `NOV-2026-${String(nextNum).padStart(3, '0')}`;
+          nextNum++;
+        }
+        usedIds.add(assignedId);
+        return normalizeIncidentForStorage({ ...raw, id: assignedId, updatedAt: nowIso }, idx + 1);
+      });
+
+      // Send to backend in byte-safe chunks (< 1.8 MB per HTTP call so Vercel never returns 413)
+      const MAX_HTTP_BYTES = 1_800_000;
+      const MAX_HTTP_ITEMS = 35;
+      const chunks: Incident[][] = [];
+      let currentChunk: Incident[] = [];
+      let currentBytes = 0;
+
+      for (const item of preparedItems) {
+        const estBytes = JSON.stringify(item).length;
+        if (
+          currentChunk.length >= MAX_HTTP_ITEMS ||
+          (currentChunk.length > 0 && currentBytes + estBytes > MAX_HTTP_BYTES)
+        ) {
+          chunks.push(currentChunk);
+          currentChunk = [];
+          currentBytes = 0;
+        }
+        currentChunk.push(item);
+        currentBytes += estBytes;
+      }
+      if (currentChunk.length > 0) chunks.push(currentChunk);
+
+      let backendSynced = true;
+      let backendCloudSynced = chunks.length > 0;
+      let backendQuotaExceeded = false;
+      let savedFromServer: Incident[] = [];
+      let serverLatestList: Incident[] | null = null;
+
+      for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+        const chunkKeepExisting = cIdx === 0 ? keepExisting : true;
+        try {
+          const res = await fetch('/api/incidents/batch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ items: chunks[cIdx], keepExisting: chunkKeepExisting }),
+          });
+          if (!res.ok) {
+            backendSynced = false;
+            backendCloudSynced = false;
+            continue;
+          }
+          const data = await res.json();
+          if (data.success) {
+            if (!data.cloudSynced) backendCloudSynced = false;
+            if (data.quotaExceeded) backendQuotaExceeded = true;
+            if (Array.isArray(data.savedItems)) {
+              savedFromServer.push(...data.savedItems);
+            }
+            if (Array.isArray(data.incidents)) {
+              serverLatestList = data.incidents;
+            }
+          } else {
+            backendSynced = false;
+            backendCloudSynced = false;
+          }
+        } catch (chunkErr) {
+          console.warn('[Backend] Chunk batch warning:', chunkErr);
+          backendSynced = false;
+          backendCloudSynced = false;
+        }
+      }
+
+      const itemsToPersistCloud = savedFromServer.length === preparedItems.length ? savedFromServer : preparedItems;
+
+      // Only write from browser if backend did not already complete Firestore persistence
+      let cloudSuccess = backendCloudSynced;
+      let quotaExceeded = backendQuotaExceeded;
+      let cloudErrorDetail: string | undefined;
+
+      if (!backendCloudSynced && !backendQuotaExceeded) {
+        const cloudResult = await saveBatchIncidentsToFirestore(itemsToPersistCloud, googleUser, {
+          replaceAll: !keepExisting,
+        });
+        cloudSuccess = cloudResult.success;
+        quotaExceeded = Boolean(cloudResult.quotaExceeded);
+        cloudErrorDetail = cloudResult.error;
+      }
+
+      if (quotaExceeded) setQuotaWarning(true);
+
+      // Deduplicate final UI list
+      const dedupMap = new Map<string, Incident>();
+      const rawUpdatedList: Incident[] =
+        serverLatestList && serverLatestList.length > 0
+          ? serverLatestList
+          : keepExisting
+            ? [...itemsToPersistCloud, ...incidents]
+            : itemsToPersistCloud;
+
+      for (const inc of rawUpdatedList) {
+        if (inc?.id && !dedupMap.has(inc.id)) {
+          dedupMap.set(inc.id, inc);
+        }
+      }
+      const updatedList = Array.from(dedupMap.values());
 
       setIncidents(updatedList);
       try {
         localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(updatedList));
-      } catch { }
+      } catch {}
 
-      showToast(`✓ Se importaron ${items.length} novedades (${keepExisting ? 'Historial conservado' : 'Reemplazo'}) y se sincronizaron en la nube.`);
+      if (cloudSuccess) {
+        showToast(
+          `✓ ${itemsToPersistCloud.length} novedades guardadas en la nube (${keepExisting ? 'Historial conservado' : 'Matriz reemplazada'}).`
+        );
+      } else if (quotaExceeded) {
+        showToast(`✓ ${itemsToPersistCloud.length} novedades cargadas localmente (cuota diaria de Firestore agotada).`);
+      } else {
+        const detail = cloudErrorDetail || (backendSynced ? 'Error parcial en Firestore' : 'Sin respuesta del servidor');
+        alert(
+          `Las novedades se cargaron en esta pantalla, pero hubo un problema al sincronizar con la nube (${detail}).`
+        );
+      }
     } catch (err: any) {
       console.error('Error importing batch:', err);
-      alert('Error de conexión al procesar el lote.');
+      alert('Error de conexión al procesar el lote: ' + (err?.message || 'Error desconocido'));
     }
   };
 
-  // Restore incidents from Google Drive or local snapshot
+  // Restore incidents from Google Drive or local snapshot without duplicate cloud writes
   const handleRestoreIncidents = async (restored: Incident[]) => {
     try {
-      const res = await fetch('/api/incidents/restore', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ incidents: restored })
-      });
-      const data = await res.json();
-      if (data.success && Array.isArray(data.incidents)) {
-        await saveBatchIncidentsToFirestore(data.incidents, googleUser);
-        setIncidents(data.incidents);
-        try {
-          localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(data.incidents));
-        } catch { }
-        showToast(`✓ Se restauraron ${data.incidents.length} novedades desde el respaldo.`);
+      const normalized = restored.map((inc, idx) => normalizeIncidentForStorage(inc, idx + 1));
+
+      let cloudSuccess = false;
+      let quotaExceeded = false;
+      let cloudError: string | undefined;
+
+      try {
+        const res = await fetch('/api/incidents/restore', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ incidents: normalized }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          cloudSuccess = Boolean(data.cloudSynced);
+          quotaExceeded = Boolean(data.quotaExceeded);
+          cloudError = data.cloudError;
+        }
+      } catch {}
+
+      if (!cloudSuccess && !quotaExceeded) {
+        const cloudResult = await saveBatchIncidentsToFirestore(normalized, googleUser, { replaceAll: true });
+        cloudSuccess = cloudResult.success;
+        quotaExceeded = Boolean(cloudResult.quotaExceeded);
+        cloudError = cloudResult.error;
+      }
+
+      if (quotaExceeded) setQuotaWarning(true);
+
+      setIncidents(normalized);
+      try {
+        localStorage.setItem('liderman_incidents_cache_v2', JSON.stringify(normalized));
+      } catch {}
+
+      if (cloudSuccess) {
+        showToast(`✓ Se restauraron ${normalized.length} novedades en la nube.`);
+      } else if (quotaExceeded) {
+        showToast(`✓ Se restauraron ${normalized.length} novedades localmente (cuota diaria de Firestore agotada).`);
+      } else {
+        alert(`Respaldo aplicado localmente, pero falló la sincronización en la nube: ${cloudError || 'Error'}`);
       }
     } catch (err) {
       console.error('Error restoring incidents:', err);
@@ -573,7 +763,7 @@ export default function App() {
       
       {/* Toast Notification */}
       {toastMessage && (
-        <div className="fixed bottom-5 right-5 z-50 bg-slate-900 border border-emerald-500 text-white px-4 py-3 rounded-xl shadow-2xl flex items-center gap-3 animate-in slide-in-from-bottom-5">
+        <div className="fixed bottom-24 right-5 z-50 bg-slate-900 border border-emerald-500 text-white px-4 py-3 rounded-xl shadow-2xl flex items-center gap-3 animate-in slide-in-from-bottom-5">
           <CheckCircle className="w-5 h-5 text-emerald-400 shrink-0" />
           <span className="text-xs font-bold">{toastMessage}</span>
         </div>
@@ -604,6 +794,33 @@ export default function App() {
       {/* Main Container */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
         
+        {/* Clean Quota Warning Banner (only shown if Firestore daily write limit is exceeded) */}
+        {quotaWarning && (
+          <div className="bg-amber-50 border border-amber-300 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-950">
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <div>
+                <span className="font-bold">Cuota diaria gratuita de Firestore alcanzada:</span>{' '}
+                los cambios se mantienen guardados localmente. La sincronización en la nube se reanudará automáticamente tras el reinicio diario de cuota o al{' '}
+                <a
+                  href={FIRESTORE_UPGRADE_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="underline font-bold text-amber-900 hover:text-amber-700"
+                >
+                  actualizar el plan en Firebase Console
+                </a>.
+              </div>
+            </div>
+            <button
+              onClick={() => setQuotaWarning(false)}
+              className="text-amber-800 hover:text-amber-950 font-bold text-[11px] shrink-0 self-end sm:self-center"
+            >
+              Ocultar
+            </button>
+          </div>
+        )}
+
         {/* Navigation Tabs (Matriz vs Repositorio Drive, and Seguridad Física vs SSOMA) */}
         <NavigationTabs
           activeModule={activeModule}
@@ -814,60 +1031,8 @@ export default function App() {
         />
       )}
 
-      {/* Unified AI Assistant Floating Button */}
-      <button
-        onClick={() => setShowAIChatDrawer(true)}
-        className="fixed bottom-6 right-6 z-40 bg-gradient-to-r from-red-600 via-red-500 to-amber-600 hover:from-red-700 hover:to-amber-700 text-white p-3.5 sm:px-4 sm:py-3 rounded-2xl shadow-xl hover:shadow-2xl flex items-center gap-2.5 transition-all hover:scale-105 active:scale-95 border border-white/20 group ring-4 ring-red-500/20"
-        title="Abrir Asistente Virtual IA (Control y Modificación en Tiempo Real)"
-      >
-        <div className="relative">
-          <Bot className="w-5 h-5 text-white animate-pulse" />
-          <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-emerald-400 rounded-full border-2 border-red-600"></span>
-        </div>
-        <div className="hidden sm:flex flex-col text-left">
-          <span className="text-xs font-black leading-tight tracking-tight">Asistente Virtual IA</span>
-          <span className="text-[10px] text-amber-200 font-bold">⚡ Control en Tiempo Real</span>
-        </div>
-      </button>
-
-      {/* AI Chat Assistant Drawer */}
-      <AIChatDrawer
-        isOpen={showAIChatDrawer}
-        onClose={() => setShowAIChatDrawer(false)}
-        onNavigateToDrive={() => setActiveModule('DRIVE')}
-        onNavigateToMatrix={() => setActiveModule('NOVEDADES')}
-        onPlatformModified={(data) => {
-          if (data.updatedIncidents) {
-            setIncidents(data.updatedIncidents);
-          }
-          if (data.updatedDocuments) {
-            setDocuments(data.updatedDocuments);
-          }
-          if (data.executedActions && data.executedActions.length > 0) {
-            data.executedActions.forEach((act: any) => {
-              if (act.type === 'NAVIGATE_UI' && act.payload) {
-                if (act.payload.activeModule) setActiveModule(act.payload.activeModule);
-                if (act.payload.activeMainSection) setActiveMainSection(act.payload.activeMainSection);
-                if (act.payload.activeViewMode) setActiveViewMode(act.payload.activeViewMode);
-                if (act.payload.selectedBranch) setSelectedBranch(act.payload.selectedBranch);
-                if (act.payload.selectedMonth) setSelectedMonth(act.payload.selectedMonth);
-                if (act.payload.openIncidentId && data.updatedIncidents) {
-                  const match = data.updatedIncidents.find((i: any) => i.id === act.payload.openIncidentId);
-                  if (match) setSelectedIncident(match);
-                }
-              }
-              if (act.type === 'CREATE_INCIDENT' && act.incident) {
-                setActiveModule('NOVEDADES');
-                setActiveMainSection(act.incident.mainSection);
-                setSelectedBranch('TODAS');
-                if (act.incident.month) setSelectedMonth(act.incident.month);
-                setSelectedIncident(act.incident);
-              }
-            });
-            showToast('⚡ Modificación realizada en tiempo real por el Asistente');
-          }
-        }}
-      />
+      {/* Visual-only Windows 97 Clippit Ornament */}
+      <ClippitOrnament />
 
       {/* Footer */}
       <footer className="border-t border-slate-200 bg-slate-50 py-6 mt-12 text-xs text-slate-500">

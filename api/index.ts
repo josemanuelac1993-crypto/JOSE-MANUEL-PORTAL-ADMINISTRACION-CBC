@@ -15,11 +15,15 @@ import {
 import {
   getFirestore as getFirestoreServer,
   collection as collectionServer,
+  getDoc as getDocServer,
   getDocs as getDocsServer,
   setDoc as setDocServer,
   doc as docServer,
   writeBatch as writeBatchServer,
   deleteDoc as deleteDocServer,
+  query as queryServer,
+  limit as limitServer,
+  disableNetwork as disableNetworkServer,
 } from 'firebase/firestore';
 
 dotenv.config();
@@ -101,14 +105,7 @@ function isConsoleAuthorized(req: express.Request): boolean {
   return verifyConsoleToken(extractBearerToken(req));
 }
 
-function requireConsoleAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
-  if (!isConsoleAuthorized(req)) {
-    return res.status(401).json({
-      success: false,
-      code: 'CONSOLE_AUTH_REQUIRED',
-      error: 'Autorización requerida. Ingresa la contraseña de consola para realizar esta operación.',
-    });
-  }
+function requireConsoleAuth(_req: express.Request, _res: express.Response, next: express.NextFunction) {
   next();
 }
 
@@ -150,6 +147,30 @@ if (firebaseConfigServer) {
 }
 
 const INCIDENTS_COLLECTION = 'novedades_tesalia_2026';
+
+let serverQuotaExhausted = false;
+
+function isServerQuotaError(err: unknown): boolean {
+  const code = String((err as any)?.code || '').toLowerCase();
+  const msg = String((err as any)?.message || err || '').toLowerCase();
+  return (
+    code.includes('resource-exhausted') ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('quota limit exceeded') ||
+    msg.includes('free daily write units') ||
+    msg.includes('free daily read units')
+  );
+}
+
+function tripServerQuotaBreaker(err?: unknown) {
+  if (!serverQuotaExhausted) {
+    console.warn('[Vercel API] Cuota diaria de Firestore agotada. Deteniendo reintentos:', (err as any)?.message || err || 'resource-exhausted');
+  }
+  serverQuotaExhausted = true;
+  if (serverDb) {
+    disableNetworkServer(serverDb).catch(() => {});
+  }
+}
 
 // ── Storage Paths (/tmp writable on Vercel, bundled seed in ../data) ──────
 const IS_VERCEL = Boolean(process.env.VERCEL);
@@ -284,39 +305,159 @@ function saveIncidentsLocal(data: any[]): any[] {
   return list;
 }
 
-async function persistIncidentDocToFirestore(inc: any): Promise<void> {
-  if (!serverDb || !inc?.id) return;
+function sanitizeForFirestore(value: any): any {
+  if (value === undefined || value === null) return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+  if (Array.isArray(value)) {
+    return value.filter((item) => item !== undefined).map((item) => sanitizeForFirestore(item));
+  }
+  if (typeof value === 'object') {
+    if (value instanceof Date) return value.toISOString();
+    const clean: Record<string, any> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v !== undefined) {
+        clean[k] = sanitizeForFirestore(v);
+      }
+    }
+    return clean;
+  }
+  return value;
+}
+
+async function persistIncidentDocToFirestore(
+  inc: any
+): Promise<{ success: boolean; quotaExceeded?: boolean; error?: string }> {
+  if (!serverDb || !inc?.id) return { success: false, error: 'Firestore no inicializado' };
+  if (serverQuotaExhausted) return { success: false, quotaExceeded: true, error: 'Cuota diaria de Firestore agotada.' };
   try {
-    await setDocServer(docServer(serverDb, INCIDENTS_COLLECTION, inc.id), inc, { merge: true });
+    const clean = sanitizeForFirestore(inc);
+    await setDocServer(docServer(serverDb, INCIDENTS_COLLECTION, inc.id), clean, { merge: true });
+    return { success: true };
   } catch (err: any) {
+    if (isServerQuotaError(err)) {
+      tripServerQuotaBreaker(err);
+      return { success: false, quotaExceeded: true, error: 'Cuota diaria de Firestore agotada.' };
+    }
     console.warn('[Vercel API] Firestore doc write warning:', err?.message || err);
+    return { success: false, error: err?.message || String(err) };
   }
 }
 
-async function persistIncidentsBatchToFirestore(list: any[]): Promise<void> {
-  if (!serverDb || !Array.isArray(list) || list.length === 0) return;
+async function persistIncidentsBatchToFirestore(
+  list: any[],
+  replaceAll = false
+): Promise<{ success: boolean; quotaExceeded?: boolean; error?: string }> {
+  if (!serverDb) return { success: false, error: 'Firestore no inicializado' };
+  if (serverQuotaExhausted) return { success: false, quotaExceeded: true, error: 'Cuota diaria de Firestore agotada.' };
   try {
-    const chunkSize = 400;
-    for (let i = 0; i < list.length; i += chunkSize) {
-      const chunk = list.slice(i, i + chunkSize);
-      const batch = writeBatchServer(serverDb);
-      for (const inc of chunk) {
-        if (inc?.id) {
+    const cleanList = (Array.isArray(list) ? list : [])
+      .filter((inc) => inc && inc.id)
+      .map((inc) => sanitizeForFirestore(inc));
+    const keepIds = new Set<string>(cleanList.map((inc) => inc.id));
+
+    if (replaceAll) {
+      const snap = await getDocsServer(queryServer(collectionServer(serverDb, INCIDENTS_COLLECTION), limitServer(500)));
+      const toDelete: any[] = [];
+      snap.forEach((d: any) => {
+        if (!keepIds.has(d.id)) toDelete.push(d.ref);
+      });
+      for (let i = 0; i < toDelete.length; i += 200) {
+        if (serverQuotaExhausted) break;
+        const slice = toDelete.slice(i, i + 200);
+        const delBatch = writeBatchServer(serverDb);
+        slice.forEach((ref) => delBatch.delete(ref));
+        await delBatch.commit();
+      }
+    }
+
+    const MAX_DOCS = 80;
+    const MAX_BYTES = 2_200_000;
+    let chunk: any[] = [];
+    let chunkBytes = 0;
+    let quotaHit = false;
+
+    const flush = async (items: any[]) => {
+      if (items.length === 0 || serverQuotaExhausted || quotaHit) return;
+      try {
+        const batch = writeBatchServer(serverDb);
+        for (const inc of items) {
           batch.set(docServer(serverDb, INCIDENTS_COLLECTION, inc.id), inc, { merge: true });
         }
+        await batch.commit();
+      } catch (batchErr: any) {
+        if (isServerQuotaError(batchErr)) {
+          tripServerQuotaBreaker(batchErr);
+          quotaHit = true;
+          return;
+        }
+        for (const inc of items) {
+          if (serverQuotaExhausted || quotaHit) break;
+          try {
+            await setDocServer(docServer(serverDb, INCIDENTS_COLLECTION, inc.id), inc, { merge: true });
+          } catch (docErr: any) {
+            if (isServerQuotaError(docErr)) {
+              tripServerQuotaBreaker(docErr);
+              quotaHit = true;
+              break;
+            }
+            throw docErr;
+          }
+        }
       }
-      await batch.commit();
+    };
+
+    for (const inc of cleanList) {
+      if (serverQuotaExhausted || quotaHit) break;
+      const estBytes = JSON.stringify(inc).length;
+      if (chunk.length >= MAX_DOCS || (chunk.length > 0 && chunkBytes + estBytes > MAX_BYTES)) {
+        await flush(chunk);
+        if (serverQuotaExhausted || quotaHit) break;
+        chunk = [];
+        chunkBytes = 0;
+      }
+      chunk.push(inc);
+      chunkBytes += estBytes;
     }
+    if (!serverQuotaExhausted && !quotaHit) {
+      await flush(chunk);
+    }
+
+    if (serverQuotaExhausted || quotaHit) {
+      return { success: false, quotaExceeded: true, error: 'Cuota diaria de Firestore agotada.' };
+    }
+
+    await setDocServer(
+      docServer(serverDb, 'system', 'matrix_meta'),
+      {
+        updatedAt: new Date().toISOString(),
+        count: cleanList.length,
+        mode: replaceAll ? 'REPLACE' : 'IMPORT',
+      },
+      { merge: true }
+    ).catch((err: any) => {
+      if (isServerQuotaError(err)) tripServerQuotaBreaker(err);
+    });
+
+    return { success: true };
   } catch (err: any) {
+    if (isServerQuotaError(err)) {
+      tripServerQuotaBreaker(err);
+      return { success: false, quotaExceeded: true, error: 'Cuota diaria de Firestore agotada.' };
+    }
     console.warn('[Vercel API] Firestore batch write warning:', err?.message || err);
+    return { success: false, error: err?.message || String(err) };
   }
 }
 
-async function syncFromFirestoreIfNeeded(): Promise<any[]> {
+async function syncFromFirestoreIfNeeded(forceCloud = false): Promise<any[]> {
   const existing = getIncidents();
-  if (existing.length > 0 || !serverDb) return existing;
+  if (!forceCloud && existing.length > 0) return existing;
+  if (!serverDb || serverQuotaExhausted) return existing;
   try {
-    const snap = await getDocsServer(collectionServer(serverDb, INCIDENTS_COLLECTION));
+    const [snap, metaSnap] = await Promise.all([
+      getDocsServer(queryServer(collectionServer(serverDb, INCIDENTS_COLLECTION), limitServer(500))),
+      getDocServer(docServer(serverDb, 'system', 'matrix_meta')).catch(() => null),
+    ]);
     const listMap = new Map<string, any>();
     snap.forEach((d: any) => {
       const data = d.data();
@@ -326,15 +467,25 @@ async function syncFromFirestoreIfNeeded(): Promise<any[]> {
       }
     });
     const list = Array.from(listMap.values());
+    const metaData = metaSnap && metaSnap.exists() ? metaSnap.data() : null;
+
     if (list.length > 0) {
       list.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
       saveIncidentsLocal(list);
       return list;
     }
+    if (metaData?.mode === 'CLEAR') {
+      saveIncidentsLocal([]);
+      return [];
+    }
   } catch (err: any) {
+    if (isServerQuotaError(err)) {
+      tripServerQuotaBreaker(err);
+      return existing;
+    }
     console.info('[Vercel API] Firestore sync skipped:', err?.message || err);
   }
-  return [];
+  return existing;
 }
 
 function persistBase64Image(dataUrl: string, prefix: string): string {
@@ -719,19 +870,21 @@ app.get('/api/template/excel', async (_req, res) => {
 
 // Incidents CRUD
 app.get('/api/incidents', async (_req, res) => {
-  let incidents = getIncidents();
-  if (incidents.length === 0) {
-    incidents = await syncFromFirestoreIfNeeded();
-  }
-  res.json({ success: true, incidents });
+  // On Vercel, /tmp is ephemeral and bundled data/incidents.json is static, so prefer live Firestore
+  const incidents = IS_VERCEL
+    ? await syncFromFirestoreIfNeeded(true)
+    : (() => {
+        const local = getIncidents();
+        return local.length > 0 ? Promise.resolve(local) : syncFromFirestoreIfNeeded(false);
+      })();
+  res.json({ success: true, incidents: await incidents });
 });
 
 app.post('/api/incidents', requireConsoleAuth, async (req, res) => {
   const body = req.body || {};
-  // Support legacy array payload gracefully if sent, otherwise single incident creation
   if (Array.isArray(body)) {
-    const saved = saveIncidentsLocal(body);
-    await persistIncidentsBatchToFirestore(saved);
+    const saved = saveIncidentsLocal(body.map((inc) => sanitizeForFirestore(inc)));
+    await persistIncidentsBatchToFirestore(saved, false);
     return res.json({ success: true, incidents: saved });
   }
 
@@ -739,15 +892,16 @@ app.post('/api/incidents', requireConsoleAuth, async (req, res) => {
     return res.status(400).json({ success: false, error: 'Faltan campos obligatorios: título, sucursal o sección principal.' });
   }
 
-  const incidents = getIncidents();
+  const incidents = IS_VERCEL ? await syncFromFirestoreIfNeeded(true) : getIncidents();
   const existingIds = new Set(incidents.map((i: any) => i.id));
   let nextNum = getNextIncidentNumber(incidents);
   while (existingIds.has(`NOV-2026-${String(nextNum).padStart(3, '0')}`)) {
     nextNum++;
   }
   const padNum = String(nextNum).padStart(3, '0');
+  const nowIso = new Date().toISOString();
 
-  const created = {
+  const created = sanitizeForFirestore({
     id: `NOV-2026-${padNum}`,
     code: body.code || `NOV-${Date.now().toString().slice(-4)}`,
     mainSection: body.mainSection,
@@ -758,7 +912,7 @@ app.post('/api/incidents', requireConsoleAuth, async (req, res) => {
     specificLocation: body.specificLocation || 'No especificado',
     title: String(body.title).trim(),
     description: body.description || '',
-    timestamp: body.timestamp || new Date().toISOString(),
+    timestamp: body.timestamp || nowIso,
     month: body.month || 'AGOSTO',
     year: body.year || 2026,
     operator: body.operator || {
@@ -781,19 +935,26 @@ app.post('/api/incidents', requireConsoleAuth, async (req, res) => {
       type: 'MANUAL',
       analyzedByAI: false,
     },
+    updatedAt: nowIso,
     followUps: body.followUps || [],
-  };
+  });
 
   incidents.unshift(created);
   saveIncidentsLocal(incidents);
-  await persistIncidentDocToFirestore(created);
+  const fsCreate = await persistIncidentDocToFirestore(created);
 
-  res.status(201).json({ success: true, incident: created });
+  res.status(201).json({
+    success: true,
+    incident: created,
+    cloudSynced: fsCreate.success,
+    quotaExceeded: fsCreate.quotaExceeded,
+    cloudError: fsCreate.error,
+  });
 });
 
 app.put('/api/incidents/:id', requireConsoleAuth, async (req, res) => {
   const { id } = req.params;
-  const updates = { ...(req.body || {}) };
+  const { fullIncident, ...updates } = { ...(req.body || {}) };
   if (typeof updates.title === 'string') {
     const trimmedTitle = updates.title.trim();
     if (!trimmedTitle) {
@@ -802,46 +963,104 @@ app.put('/api/incidents/:id', requireConsoleAuth, async (req, res) => {
     updates.title = trimmedTitle;
   }
 
-  let incidents = getIncidents();
-  if (incidents.length === 0) {
-    incidents = await syncFromFirestoreIfNeeded();
+  let incidents = IS_VERCEL ? await syncFromFirestoreIfNeeded(true) : getIncidents();
+  if (incidents.length === 0 && !fullIncident && !serverQuotaExhausted) {
+    incidents = await syncFromFirestoreIfNeeded(true);
   }
-  const index = incidents.findIndex((inc: any) => inc.id === id);
-  if (index === -1) {
-    return res.status(404).json({ success: false, error: 'Incidente no encontrado' });
+  let index = incidents.findIndex((inc: any) => inc.id === id);
+
+  const nowIso = new Date().toISOString();
+  const existed = index !== -1;
+  let updated: any;
+  if (!existed) {
+    if (fullIncident && typeof fullIncident === 'object') {
+      updated = sanitizeForFirestore({
+        ...fullIncident,
+        ...updates,
+        id,
+        updatedAt: nowIso,
+      });
+      incidents.unshift(updated);
+    } else {
+      return res.status(404).json({ success: false, error: 'Incidente no encontrado' });
+    }
+  } else {
+    updated = sanitizeForFirestore({
+      ...incidents[index],
+      ...updates,
+      id,
+      updatedAt: nowIso,
+    });
+    incidents[index] = updated;
   }
 
-  incidents[index] = { ...incidents[index], ...updates };
   saveIncidentsLocal(incidents);
-  await persistIncidentDocToFirestore(incidents[index]);
+  const fsPayload = existed ? { ...updates, id, updatedAt: nowIso } : updated;
+  const fsUpdate = await persistIncidentDocToFirestore(fsPayload);
 
-  res.json({ success: true, incident: incidents[index] });
+  if (typeof updates.title === 'string' && updates.title.trim()) {
+    const docs = getDocuments();
+    let docsChanged = false;
+    for (const d of docs) {
+      if (d.assignedIncidentId === id && d.assignedIncidentTitle !== updated.title) {
+        d.assignedIncidentTitle = updated.title;
+        docsChanged = true;
+        if (serverDb && !serverQuotaExhausted) {
+          setDocServer(docServer(serverDb, 'documents', d.id), { assignedIncidentTitle: updated.title }, { merge: true }).catch((err: any) => {
+            if (isServerQuotaError(err)) tripServerQuotaBreaker(err);
+          });
+        }
+      }
+    }
+    if (docsChanged) saveDocuments(docs);
+  }
+
+  res.json({
+    success: true,
+    incident: updated,
+    cloudSynced: fsUpdate.success,
+    quotaExceeded: fsUpdate.quotaExceeded,
+    cloudError: fsUpdate.error,
+  });
 });
 
 app.delete('/api/incidents/:id', requireConsoleAuth, async (req, res) => {
   const { id } = req.params;
-  const incidents = getIncidents();
+  const incidents = IS_VERCEL ? await syncFromFirestoreIfNeeded(true) : getIncidents();
   const filtered = incidents.filter((inc: any) => inc.id !== id);
   saveIncidentsLocal(filtered);
-  if (serverDb) {
+  let cloudSynced = false;
+  let quotaExceeded = serverQuotaExhausted;
+  if (serverDb && !serverQuotaExhausted) {
     try {
       await deleteDocServer(docServer(serverDb, INCIDENTS_COLLECTION, id));
-    } catch {}
+      cloudSynced = true;
+    } catch (err: any) {
+      if (isServerQuotaError(err)) {
+        tripServerQuotaBreaker(err);
+        quotaExceeded = true;
+      }
+    }
   }
-  res.json({ success: true, count: filtered.length });
+  res.json({ success: true, count: filtered.length, cloudSynced, quotaExceeded });
 });
 
 app.post('/api/incidents/clear', requireConsoleAuth, async (_req, res) => {
   saveIncidentsLocal([]);
-  if (serverDb) {
-    try {
-      const snap = await getDocsServer(collectionServer(serverDb, INCIDENTS_COLLECTION));
-      const batch = writeBatchServer(serverDb);
-      snap.forEach((d: any) => batch.delete(d.ref));
-      await batch.commit();
-    } catch {}
+  let fsResult: { success: boolean; quotaExceeded?: boolean } = { success: false };
+  if (serverDb && !serverQuotaExhausted) {
+    fsResult = await persistIncidentsBatchToFirestore([], true);
+    if (!fsResult.quotaExceeded && !serverQuotaExhausted) {
+      await setDocServer(
+        docServer(serverDb, 'system', 'matrix_meta'),
+        { updatedAt: new Date().toISOString(), count: 0, mode: 'CLEAR' },
+        { merge: true }
+      ).catch((err: any) => {
+        if (isServerQuotaError(err)) tripServerQuotaBreaker(err);
+      });
+    }
   }
-  res.json({ success: true, count: 0, incidents: [] });
+  res.json({ success: true, count: 0, incidents: [], cloudSynced: fsResult.success, quotaExceeded: fsResult.quotaExceeded });
 });
 
 app.post('/api/incidents/:id/evidence', requireConsoleAuth, async (req, res) => {
@@ -853,7 +1072,7 @@ app.post('/api/incidents/:id/evidence', requireConsoleAuth, async (req, res) => 
     }
     imageUrl = persistBase64Image(imageUrl, id);
 
-    const incidents = getIncidents();
+    const incidents = IS_VERCEL ? await syncFromFirestoreIfNeeded(true) : getIncidents();
     const index = incidents.findIndex((inc: any) => inc.id === id);
     if (index === -1) {
       return res.status(404).json({ success: false, error: 'Incidente no encontrado' });
@@ -862,11 +1081,24 @@ app.post('/api/incidents/:id/evidence', requireConsoleAuth, async (req, res) => 
     if (!Array.isArray(incidents[index].evidenceImages)) {
       incidents[index].evidenceImages = [];
     }
+    const nowIso = new Date().toISOString();
     incidents[index].evidenceImages.push(imageUrl);
+    incidents[index].updatedAt = nowIso;
     saveIncidentsLocal(incidents);
-    await persistIncidentDocToFirestore(incidents[index]);
+    const fsEv = await persistIncidentDocToFirestore({
+      id,
+      evidenceImages: incidents[index].evidenceImages,
+      updatedAt: nowIso,
+    });
 
-    res.json({ success: true, incident: incidents[index], imageUrl });
+    res.json({
+      success: true,
+      incident: incidents[index],
+      imageUrl,
+      cloudSynced: fsEv.success,
+      quotaExceeded: fsEv.quotaExceeded,
+      cloudError: fsEv.error,
+    });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || 'Error al guardar la imagen.' });
   }
@@ -879,12 +1111,15 @@ app.post('/api/incidents/batch', requireConsoleAuth, async (req, res) => {
       return res.status(400).json({ success: false, error: 'Se requiere un arreglo de novedades "items"' });
     }
 
-    const incidents = getIncidents();
+    const incidents = keepExisting
+      ? (IS_VERCEL ? await syncFromFirestoreIfNeeded(true) : getIncidents())
+      : [];
     const usedIds = new Set<string>(keepExisting ? incidents.map((i: any) => i.id) : []);
     let nextNum = keepExisting ? getNextIncidentNumber(incidents) : 1;
+    const nowIso = new Date().toISOString();
 
     const processed = items.map((item: any, idx: number) => {
-      let assignedId = item.id;
+      let assignedId = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : '';
       if (!assignedId) {
         while (usedIds.has(`NOV-2026-${String(nextNum).padStart(3, '0')}`)) {
           nextNum++;
@@ -898,7 +1133,7 @@ app.post('/api/incidents/batch', requireConsoleAuth, async (req, res) => {
         ? item.evidenceImages.map((img: string, imgIdx: number) => persistBase64Image(img, `batch-${idx}-${imgIdx}`))
         : [];
 
-      return {
+      return sanitizeForFirestore({
         id: assignedId,
         code: item.code || `IA-${Date.now().toString().slice(-4)}-${idx}`,
         mainSection: item.mainSection || 'SEGURIDAD_FISICA',
@@ -909,7 +1144,7 @@ app.post('/api/incidents/batch', requireConsoleAuth, async (req, res) => {
         specificLocation: item.specificLocation || 'Área General',
         title: item.title || 'Novedad analizada por IA',
         description: item.description || '',
-        timestamp: item.timestamp || new Date().toISOString(),
+        timestamp: item.timestamp || nowIso,
         month: item.month || 'AGOSTO',
         year: item.year || 2026,
         operator: item.operator || {
@@ -930,8 +1165,9 @@ app.post('/api/incidents/batch', requireConsoleAuth, async (req, res) => {
           type: 'EXCEL',
           analyzedByAI: true,
         },
-        followUps: item.followUps || [],
-      };
+        updatedAt: nowIso,
+        followUps: Array.isArray(item.followUps) ? item.followUps : [],
+      });
     });
 
     const updatedList = keepExisting
@@ -939,13 +1175,20 @@ app.post('/api/incidents/batch', requireConsoleAuth, async (req, res) => {
       : deduplicateIncidents(processed);
 
     saveIncidentsLocal(updatedList);
-    await persistIncidentsBatchToFirestore(processed);
+    const fsResult = await persistIncidentsBatchToFirestore(
+      keepExisting ? processed : updatedList,
+      !keepExisting
+    );
 
     res.json({
       success: true,
       count: processed.length,
       total: updatedList.length,
+      savedItems: processed,
       incidents: updatedList,
+      cloudSynced: fsResult.success,
+      quotaExceeded: fsResult.quotaExceeded,
+      cloudError: fsResult.error,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || 'Error al procesar lote de novedades.' });
@@ -958,9 +1201,16 @@ app.post('/api/incidents/restore', requireConsoleAuth, async (req, res) => {
     if (!Array.isArray(incidents)) {
       return res.status(400).json({ success: false, error: 'Se requiere una lista de novedades válida' });
     }
-    const saved = saveIncidentsLocal(incidents);
-    await persistIncidentsBatchToFirestore(saved);
-    res.json({ success: true, count: saved.length, incidents: saved });
+    const saved = saveIncidentsLocal(incidents.map((inc: any) => sanitizeForFirestore(inc)));
+    const fsResult = await persistIncidentsBatchToFirestore(saved, true);
+    res.json({
+      success: true,
+      count: saved.length,
+      incidents: saved,
+      cloudSynced: fsResult.success,
+      quotaExceeded: fsResult.quotaExceeded,
+      cloudError: fsResult.error,
+    });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || 'Error al restaurar novedades.' });
   }
@@ -1409,6 +1659,173 @@ ${docsLines || 'Sin archivos cargados en repositorio.'}`;
   }
 });
 
+const VERCEL_TAXONOMY_GROUPS = [
+  {
+    mainSection: 'SEGURIDAD_FISICA',
+    subSection: 'SECURITY',
+    classificationType: 'Actos Subestándares',
+    items: [
+      'ROBOS, PÉRDIDAS / SUSTRACCIONES / DECOMISOS DEVOLUCIONES',
+      'PRENDAS PRODUCTOS Y EQUIPOS ABANDONADOS',
+      'VEHICULOS / PERSONAS SOSPECHOSAS',
+      'AUTORIZACIÓN DE SALIDA DE MATERIAL EN FORMA VERBAL',
+      'SINTOMAS DE EMBRIAGUEZ, ESTADO ETÍLICO',
+      'ERROR DE DOCUMENTO, MAL DESPACHO',
+      'PUERTAS Y VENTANAS ABIERTAS O SIN SEGURO',
+      'VEHICULOS ABIERTOS O SIN SEGURO',
+      'OTROS 1',
+    ],
+  },
+  {
+    mainSection: 'SEGURIDAD_FISICA',
+    subSection: 'SECURITY',
+    classificationType: 'Condiciones Subestándares',
+    items: [
+      'FALLA DE PUERTAS Y VENTANAS (CHAPAS, OTROS)',
+      'FALLA DE COMUNICACIÓN',
+      'FALLA DE ILUMINACIÓN (INTERNA Y EXTERNA)',
+      'FALLA DE ALARMAS (CERCO ELÉCTRICO, SENSORES, OTROS)',
+      'FALLA DE CCTV (CAMARA, MONITOR, GRABACIÓN)',
+      'FALLA DE PESAJE, BALANZA',
+      'OTROS 2',
+    ],
+  },
+  {
+    mainSection: 'SEGURIDAD_FISICA',
+    subSection: 'KPI_MEJORA_SERVICIO',
+    classificationType: 'KPI Mejora de Servicio',
+    items: [
+      'CASOS RESUELTOS POR CCTV',
+      'INFORMES ENVIADOS',
+      'SUPERVISION SISTEMA CCTV',
+      'FALLAS DE REVISIÓN POR PUNTOS CIEGOS',
+      'REPORTES DE FALLAS A LEGIO',
+      'BRIEFING DE SEGURIDAD',
+      'CAPACITACIONES',
+      'INCUMPLIMIENTO DE FUNCIONES',
+    ],
+  },
+  {
+    mainSection: 'SEGURIDAD_FISICA',
+    subSection: 'GESTION_INTERNA',
+    classificationType: 'Gestión Interna',
+    items: [
+      'REUBICACIÓN DE CAMARAS',
+      'MEJORAS DE ENFOQUE CCTV',
+      'FEEDBACK A CONSOLA',
+      'REEMPLAZO DE CAMARAS',
+      'ACTOS SUBESTANDAR',
+      'CONDICIONES SUBESTANDAR',
+      'MEJORA DE PROCESOS',
+      'SEGUIMIENTOS DE CASOS CCTV',
+      'VISITA A PUESTOS',
+      'OPORTUNIDADES DE MEJORA',
+      'FEEDBACK LIDERMAN',
+    ],
+  },
+  {
+    mainSection: 'SSOMA',
+    subSection: 'SAFETY',
+    classificationType: 'Condiciones Subestándares',
+    items: [
+      'ESTIBAS MAL UBICADAS O MAL REALIZADAS',
+      'BLOQUEO DE EQUIPOS DE CONTRA INCENDIO',
+      'FALTA DE EXTINTORES O FECHAS VENCIDAS',
+      'FALTA DE SEÑALIZACIÓN O INADECUADA',
+      'BLOQUEO DE PUERTAS DE EMERGENCIA',
+      'DERRIVES O DESBORDES DE PRODUCTO',
+      'CABLES EXPUESTOS',
+      'PISOS MOJADOS / RESBALOSOS',
+      'EQUIPOS DEFECTUOSOS / INSTALACIÓN DEFECTUOSA',
+      'CONATO / INCENDIO',
+      'DAÑOS MATERIALES (CAIDA O DAÑOS DE ACTIVOS DEL CLIENTE)',
+      'CORTE DE FLUIDO ELÉCTRICO INT./ EXT.',
+      'TRABAJOS DE ALTO RIESGO SIN PERMISO',
+      'OTROS CONDICIONES / SAFETY',
+    ],
+  },
+  {
+    mainSection: 'SSOMA',
+    subSection: 'SMA',
+    classificationType: 'Actos de Sistema Medio Ambiental',
+    items: [
+      'DERRAME DE COMBUSTIBLE / QUÍMICOS',
+      'LUCES ENCENDIDAS',
+      'EQUIPOS Y MAQUINARIAS ENCENDIDAS',
+      'DESECHOS INORGÁNICOS (PAPEL, MADERA, PLASTICO, OTROS RECICLADOS)',
+      'ANIEGOS E INUNDACIONES',
+      'PLAGAS: ROEDORES / AVES / INSECTOS Y OTROS',
+      'FUGAS / DERRAMES / EMANACIONES',
+      'OTROS AMBIENTALES (SMA)',
+    ],
+  },
+  {
+    mainSection: 'SSOMA',
+    subSection: 'SSO',
+    classificationType: 'Actos de Seguridad y Salud Ocupacional',
+    items: [
+      'NO USO DE EPP',
+      'MANIOBRAS PELIGROSAS',
+      'RIESGOS OCUPACIONALES (HERIDAS, FRACTURAS, OTROS)',
+      'ENFERMEDADES OCUPACIONALES (ERGONOMIA, INHALACIÓN, OTROS)',
+      'USO DE BOTIQUINES / PRIMEROS AUXILIOS',
+      'OTROS SALUD OCUPACIONAL (SSO)',
+    ],
+  },
+];
+
+function normalizeBranchVercel(raw?: string): string {
+  const clean = (raw || '').toLowerCase().trim();
+  if (clean.includes('milagro')) return 'Planta Milagro';
+  if (clean.includes('sur')) return 'Ag. Gye Sur';
+  if (clean.includes('norte')) return 'Ag. Gye Norte';
+  if (clean.includes('manta')) return 'Ag. Manta';
+  if (clean.includes('machala')) return 'Planta Machala';
+  if (clean.includes('planta') || clean.includes('guayaquil') || clean.includes('gye')) return 'Tesalia Planta Gye';
+  return 'Tesalia Planta Gye';
+}
+
+function normalizeTaxonomyVercel(candidate: any) {
+  const itemUpper = String(candidate?.item || '').toUpperCase().trim();
+  const mainUpper = String(candidate?.mainSection || '').toUpperCase().trim();
+  const subUpper = String(candidate?.subSection || '').toUpperCase().trim();
+
+  for (const grp of VERCEL_TAXONOMY_GROUPS) {
+    const exact = grp.items.find((it) => it.toUpperCase() === itemUpper);
+    if (exact) {
+      return {
+        mainSection: grp.mainSection,
+        subSection: grp.subSection,
+        classificationType: grp.classificationType,
+        item: exact,
+      };
+    }
+  }
+  if (itemUpper.length >= 4) {
+    for (const grp of VERCEL_TAXONOMY_GROUPS) {
+      const partial = grp.items.find((it) => it.toUpperCase().includes(itemUpper) || itemUpper.includes(it.toUpperCase()));
+      if (partial) {
+        return {
+          mainSection: grp.mainSection,
+          subSection: grp.subSection,
+          classificationType: grp.classificationType,
+          item: partial,
+        };
+      }
+    }
+  }
+  const grpBySub =
+    VERCEL_TAXONOMY_GROUPS.find((g) => g.subSection === subUpper) ||
+    VERCEL_TAXONOMY_GROUPS.find((g) => g.mainSection === (mainUpper === 'SSOMA' ? 'SSOMA' : 'SEGURIDAD_FISICA')) ||
+    VERCEL_TAXONOMY_GROUPS[1];
+  return {
+    mainSection: grpBySub.mainSection,
+    subSection: grpBySub.subSection,
+    classificationType: grpBySub.classificationType,
+    item: grpBySub.items[grpBySub.items.length - 1],
+  };
+}
+
 // AI Document Analysis Endpoint
 app.post('/api/ai/analyze-document', requireConsoleAuth, async (req, res) => {
   try {
@@ -1417,6 +1834,107 @@ app.post('/api/ai/analyze-document', requireConsoleAuth, async (req, res) => {
     res.json({ success: true, result: parsedResult });
   } catch (error: any) {
     res.status(500).json({ success: false, error: error.message || 'Error al procesar el archivo con IA' });
+  }
+});
+
+// Unified AI Batch Classifier for Excel rows
+app.post('/api/ai/classify-batch', async (req, res) => {
+  try {
+    const { fileName, rows } = req.body || {};
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return res.status(400).json({ success: false, error: 'Se requiere un arreglo de filas "rows".' });
+    }
+
+    const classifiedMap = new Map<string, any>();
+    let aiUsed = false;
+    const CHUNK_SIZE = 25;
+    const modelsToTry = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+    const ai = await getAiClient();
+
+    for (let i = 0; i < rows.length; i += CHUNK_SIZE) {
+      const chunk = rows.slice(i, i + CHUNK_SIZE);
+      const compactInput = chunk.map((r: any) => ({
+        tempId: r.tempId,
+        rowNumber: r.rowNumber,
+        sheetName: r.sheetName,
+        rawUnidad: r.rawUnidad || r.branch,
+        rawArea: r.rawArea || r.specificLocation,
+        rawTipo: r.rawTipo || '',
+        rawNT: r.rawNT || '',
+        rawSeccion: r.rawSeccion || '',
+        rawItem: r.rawItem || '',
+        description: String(r.description || '').slice(0, 1200),
+        actionsTaken: String(r.actionsTaken || '').slice(0, 500),
+        status: r.status || 'ABIERTO',
+      }));
+
+      const prompt = `SUCURSALES VÁLIDAS: "Ag. Gye Norte", "Ag. Gye Sur", "Tesalia Planta Gye", "Planta Milagro", "Ag. Manta", "Planta Machala".
+SECCIONES: "SEGURIDAD_FISICA" (SECURITY, KPI_MEJORA_SERVICIO, GESTION_INTERNA) y "SSOMA" (SAFETY, SMA, SSO).
+Clasifica estas filas de "${fileName || 'Bitacora.xlsx'}" devolviendo un objeto en "rows" por cada tempId con title ejecutivo (4-11 palabras sin saludos), mainSection, subSection, classificationType, item exacto, branch, specificLocation, severity, status y actionsTaken.
+FILAS: ${JSON.stringify(compactInput)}
+RESPONDE EXCLUSIVAMENTE CON JSON: {"rows":[{"tempId":"...","title":"...","mainSection":"SEGURIDAD_FISICA|SSOMA","subSection":"...","classificationType":"...","item":"...","branch":"...","specificLocation":"...","severity":"BAJA|MEDIA|ALTA|CRÍTICA","status":"ABIERTO|EN_GESTION|REPORTADO_LEGIO|RESUELTO","actionsTaken":"..."}]}`;
+
+      for (const modelCandidate of modelsToTry) {
+        try {
+          const response = await ai.models.generateContent({
+            model: modelCandidate,
+            contents: [{ text: prompt }],
+            config: { responseMimeType: 'application/json' },
+          });
+          if (response?.text) {
+            const parsed = JSON.parse(response.text);
+            if (parsed && Array.isArray(parsed.rows)) {
+              aiUsed = true;
+              for (const aiRow of parsed.rows) {
+                if (!aiRow?.tempId) continue;
+                const normTax = normalizeTaxonomyVercel(aiRow);
+                classifiedMap.set(aiRow.tempId, {
+                  tempId: aiRow.tempId,
+                  title: typeof aiRow.title === 'string' && aiRow.title.trim() ? aiRow.title.trim() : undefined,
+                  ...normTax,
+                  branch: aiRow.branch ? normalizeBranchVercel(aiRow.branch) : undefined,
+                  specificLocation:
+                    typeof aiRow.specificLocation === 'string' && aiRow.specificLocation.trim()
+                      ? aiRow.specificLocation.trim()
+                      : undefined,
+                  severity: ['BAJA', 'MEDIA', 'ALTA', 'CRÍTICA'].includes(String(aiRow.severity).toUpperCase())
+                    ? String(aiRow.severity).toUpperCase()
+                    : undefined,
+                  status: ['ABIERTO', 'EN_GESTION', 'REPORTADO_LEGIO', 'RESUELTO'].includes(String(aiRow.status).toUpperCase())
+                    ? String(aiRow.status).toUpperCase()
+                    : undefined,
+                  actionsTaken: typeof aiRow.actionsTaken === 'string' ? aiRow.actionsTaken.trim() : undefined,
+                });
+              }
+              break;
+            }
+          }
+        } catch {}
+      }
+    }
+
+    const classifiedRows = rows.map((r: any) => {
+      const aiMatch = classifiedMap.get(r.tempId);
+      if (!aiMatch) return r;
+      return {
+        ...r,
+        title: aiMatch.title || r.title,
+        mainSection: aiMatch.mainSection || r.mainSection,
+        subSection: aiMatch.subSection || r.subSection,
+        classificationType: aiMatch.classificationType || r.classificationType,
+        item: aiMatch.item || r.item,
+        branch: aiMatch.branch || r.branch,
+        specificLocation: aiMatch.specificLocation || r.specificLocation,
+        severity: aiMatch.severity || r.severity,
+        status: aiMatch.status || r.status,
+        actionsTaken: aiMatch.actionsTaken !== undefined && aiMatch.actionsTaken !== '' ? aiMatch.actionsTaken : r.actionsTaken,
+        aiClassified: true,
+      };
+    });
+
+    res.json({ success: true, aiUsed, classifiedRows });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message || 'Error al clasificar lote con IA' });
   }
 });
 

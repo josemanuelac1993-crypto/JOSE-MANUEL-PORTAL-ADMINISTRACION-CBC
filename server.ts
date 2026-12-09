@@ -16,7 +16,10 @@ import {
   setDoc as setDocServer, 
   doc as docServer, 
   writeBatch as writeBatchServer, 
-  deleteDoc as deleteDocServer 
+  deleteDoc as deleteDocServer,
+  query as queryServer,
+  limit as limitServer,
+  disableNetwork as disableNetworkServer
 } from 'firebase/firestore';
 
 const require = createRequire(import.meta.url);
@@ -153,15 +156,39 @@ try {
   console.warn('[Backend] No se pudo inicializar Firestore en el servidor:', err);
 }
 
+let serverQuotaExhausted = false;
+
+function isServerQuotaError(err: unknown): boolean {
+  const code = String((err as any)?.code || '').toLowerCase();
+  const msg = String((err as any)?.message || err || '').toLowerCase();
+  return (
+    code.includes('resource-exhausted') ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('quota limit exceeded') ||
+    msg.includes('free daily write units') ||
+    msg.includes('free daily read units')
+  );
+}
+
+function tripServerQuotaBreaker(err?: unknown) {
+  if (!serverQuotaExhausted) {
+    console.warn('[Backend] Cuota diaria de Firestore agotada. Deteniendo reintentos:', (err as any)?.message || err || 'resource-exhausted');
+  }
+  serverQuotaExhausted = true;
+  if (serverDb) {
+    disableNetworkServer(serverDb).catch(() => {});
+  }
+}
+
 // Initial dataset
 const INITIAL_INCIDENTS: any[] = [];
 const INCIDENTS_COLLECTION = 'novedades_tesalia_2026';
 
 // Helper to load incidents from Google Cloud Firestore
 async function syncFromFirestore(): Promise<any[]> {
-  if (!serverDb) return [];
+  if (!serverDb || serverQuotaExhausted) return [];
   try {
-    const snap = await getDocsServer(collectionServer(serverDb, INCIDENTS_COLLECTION));
+    const snap = await getDocsServer(queryServer(collectionServer(serverDb, INCIDENTS_COLLECTION), limitServer(500)));
     const list: any[] = [];
     snap.forEach((d: any) => {
       const data = d.data();
@@ -177,13 +204,19 @@ async function syncFromFirestore(): Promise<any[]> {
       return list;
     }
   } catch (err) {
+    if (isServerQuotaError(err)) {
+      tripServerQuotaBreaker(err);
+      return [];
+    }
     console.warn('[Backend] Info al leer desde Firestore:', err);
   }
   return [];
 }
 
-// Run initial sync on boot
-syncFromFirestore().catch(() => {});
+// Only read Firestore on boot if local storage has no incidents yet
+if (getIncidents().length === 0) {
+  syncFromFirestore().catch(() => {});
+}
 
 function getIncidents(): any[] {
   // 1. Primary storage file
@@ -215,34 +248,183 @@ function getIncidents(): any[] {
   return [];
 }
 
-function saveIncidents(data: any[]) {
+function sanitizeForFirestore(value: any): any {
+  if (value === undefined || value === null) return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+  if (Array.isArray(value)) {
+    return value.filter((item) => item !== undefined).map((item) => sanitizeForFirestore(item));
+  }
+  if (typeof value === 'object') {
+    if (value instanceof Date) return value.toISOString();
+    const clean: Record<string, any> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v !== undefined) {
+        clean[k] = sanitizeForFirestore(v);
+      }
+    }
+    return clean;
+  }
+  return value;
+}
+
+function getNextIncidentNumber(list: any[]): number {
+  let maxNum = Array.isArray(list) ? list.length : 0;
+  for (const inc of Array.isArray(list) ? list : []) {
+    const match = typeof inc?.id === 'string' && inc.id.match(/^NOV-\d{4}-(\d+)$/);
+    if (match) {
+      const n = parseInt(match[1], 10);
+      if (!isNaN(n) && n > maxNum) maxNum = n;
+    }
+  }
+  return maxNum + 1;
+}
+
+function deduplicateIncidents(list: any[]): any[] {
+  const seen = new Map<string, any>();
+  for (const item of Array.isArray(list) ? list : []) {
+    if (item && item.id && !seen.has(item.id)) {
+      seen.set(item.id, item);
+    }
+  }
+  return Array.from(seen.values());
+}
+
+async function persistSingleDocToFirestore(
+  id: string,
+  payload: Record<string, any>
+): Promise<{ success: boolean; quotaExceeded?: boolean; error?: string }> {
+  if (!serverDb) return { success: false, error: 'Firestore no inicializado en el servidor' };
+  if (serverQuotaExhausted) return { success: false, quotaExceeded: true, error: 'Cuota diaria de Firestore agotada.' };
   try {
-    const list = Array.isArray(data) ? data : [];
+    const clean = sanitizeForFirestore({ ...payload, id });
+    await setDocServer(docServer(serverDb, INCIDENTS_COLLECTION, id), clean, { merge: true });
+    return { success: true };
+  } catch (fsErr: any) {
+    if (isServerQuotaError(fsErr)) {
+      tripServerQuotaBreaker(fsErr);
+      return { success: false, quotaExceeded: true, error: 'Cuota diaria de Firestore agotada.' };
+    }
+    console.warn('[Backend] Warning saving single incident to Firestore:', fsErr?.message || fsErr);
+    return { success: false, error: fsErr?.message || String(fsErr) };
+  }
+}
+
+async function persistIncidentsBatchToFirestore(
+  list: any[],
+  replaceAll = false
+): Promise<{ success: boolean; quotaExceeded?: boolean; error?: string }> {
+  if (!serverDb) return { success: false, error: 'Firestore no inicializado en el servidor' };
+  if (serverQuotaExhausted) return { success: false, quotaExceeded: true, error: 'Cuota diaria de Firestore agotada.' };
+  try {
+    const cleanList = (Array.isArray(list) ? list : [])
+      .filter((inc) => inc && inc.id)
+      .map((inc) => sanitizeForFirestore(inc));
+    const keepIds = new Set<string>(cleanList.map((inc) => inc.id));
+
+    if (replaceAll) {
+      const snap = await getDocsServer(queryServer(collectionServer(serverDb, INCIDENTS_COLLECTION), limitServer(500)));
+      const toDelete: any[] = [];
+      snap.forEach((d: any) => {
+        if (!keepIds.has(d.id)) toDelete.push(d.ref);
+      });
+      for (let i = 0; i < toDelete.length; i += 200) {
+        if (serverQuotaExhausted) break;
+        const slice = toDelete.slice(i, i + 200);
+        const delBatch = writeBatchServer(serverDb);
+        slice.forEach((ref) => delBatch.delete(ref));
+        await delBatch.commit();
+      }
+    }
+
+    const MAX_DOCS = 80;
+    const MAX_BYTES = 2_200_000;
+    let chunk: any[] = [];
+    let chunkBytes = 0;
+    let quotaHit = false;
+
+    const flush = async (items: any[]) => {
+      if (items.length === 0 || serverQuotaExhausted || quotaHit) return;
+      try {
+        const batch = writeBatchServer(serverDb);
+        for (const inc of items) {
+          batch.set(docServer(serverDb, INCIDENTS_COLLECTION, inc.id), inc, { merge: true });
+        }
+        await batch.commit();
+      } catch (batchErr: any) {
+        if (isServerQuotaError(batchErr)) {
+          tripServerQuotaBreaker(batchErr);
+          quotaHit = true;
+          return;
+        }
+        for (const inc of items) {
+          if (serverQuotaExhausted || quotaHit) break;
+          try {
+            await setDocServer(docServer(serverDb, INCIDENTS_COLLECTION, inc.id), inc, { merge: true });
+          } catch (docErr: any) {
+            if (isServerQuotaError(docErr)) {
+              tripServerQuotaBreaker(docErr);
+              quotaHit = true;
+              break;
+            }
+            throw docErr;
+          }
+        }
+      }
+    };
+
+    for (const inc of cleanList) {
+      if (serverQuotaExhausted || quotaHit) break;
+      const estBytes = JSON.stringify(inc).length;
+      if (chunk.length >= MAX_DOCS || (chunk.length > 0 && chunkBytes + estBytes > MAX_BYTES)) {
+        await flush(chunk);
+        if (serverQuotaExhausted || quotaHit) break;
+        chunk = [];
+        chunkBytes = 0;
+      }
+      chunk.push(inc);
+      chunkBytes += estBytes;
+    }
+    if (!serverQuotaExhausted && !quotaHit) {
+      await flush(chunk);
+    }
+
+    if (serverQuotaExhausted || quotaHit) {
+      return { success: false, quotaExceeded: true, error: 'Cuota diaria de Firestore agotada.' };
+    }
+
+    await setDocServer(
+      docServer(serverDb, 'system', 'matrix_meta'),
+      {
+        updatedAt: new Date().toISOString(),
+        count: cleanList.length,
+        mode: replaceAll ? 'REPLACE' : 'IMPORT',
+      },
+      { merge: true }
+    ).catch((err: any) => {
+      if (isServerQuotaError(err)) tripServerQuotaBreaker(err);
+    });
+
+    console.log(`[Backend] ${cleanList.length} novedades respaldadas en Google Cloud Firestore.`);
+    return { success: true };
+  } catch (fsErr: any) {
+    if (isServerQuotaError(fsErr)) {
+      tripServerQuotaBreaker(fsErr);
+      return { success: false, quotaExceeded: true, error: 'Cuota diaria de Firestore agotada.' };
+    }
+    console.warn('[Backend] Error al respaldar lote en Firestore:', fsErr?.message || fsErr);
+    return { success: false, error: fsErr?.message || String(fsErr) };
+  }
+}
+
+function saveIncidents(data: any[], _options?: { skipFirestore?: boolean }) {
+  try {
+    const list = deduplicateIncidents(Array.isArray(data) ? data : []);
     fs.writeFileSync(DATA_FILE, JSON.stringify(list, null, 2), 'utf-8');
     if (list.length > 0) {
       fs.writeFileSync(BACKUP_FILE, JSON.stringify(list, null, 2), 'utf-8');
     }
-
-    // Persist to Google Cloud Firestore asynchronously
-    if (serverDb && list.length > 0) {
-      (async () => {
-        try {
-          const chunkSize = 400;
-          for (let i = 0; i < list.length; i += chunkSize) {
-            const chunk = list.slice(i, i + chunkSize);
-            const batch = writeBatchServer(serverDb);
-            for (const inc of chunk) {
-              const docRef = docServer(serverDb, INCIDENTS_COLLECTION, inc.id);
-              batch.set(docRef, inc, { merge: true });
-            }
-            await batch.commit();
-          }
-          console.log(`[Backend] ${list.length} novedades respaldadas en Google Cloud Firestore.`);
-        } catch (fsErr) {
-          console.warn('[Backend] Error al respaldar lote en Firestore:', fsErr);
-        }
-      })();
-    }
+    // IMPORTANT: Local disk save only. Firestore writes must be explicit & single-doc per mutation
+    // so single edits/deletes never rewrite the entire 88-doc collection.
   } catch (err) {
     console.error('Error saving incidents:', err);
   }
@@ -525,17 +707,21 @@ app.get('/api/incidents', async (req, res) => {
 });
 
 // 2. Create single incident (from Console Operator manual form)
-app.post('/api/incidents', (req, res) => {
+app.post('/api/incidents', async (req, res) => {
   const newIncident = req.body;
   if (!newIncident.title || !newIncident.branch || !newIncident.mainSection) {
     return res.status(400).json({ success: false, error: 'Faltan campos obligatorios: título, sucursal o sección principal.' });
   }
 
   const incidents = getIncidents();
-  const nextNum = incidents.length + 1;
+  const existingIds = new Set(incidents.map((i: any) => i.id));
+  let nextNum = getNextIncidentNumber(incidents);
+  while (existingIds.has(`NOV-2026-${String(nextNum).padStart(3, '0')}`)) {
+    nextNum++;
+  }
   const padNum = String(nextNum).padStart(3, '0');
   
-  const created = {
+  const created = sanitizeForFirestore({
     id: `NOV-2026-${padNum}`,
     code: newIncident.code || `NOV-${Date.now().toString().slice(-4)}`,
     mainSection: newIncident.mainSection,
@@ -571,15 +757,22 @@ app.post('/api/incidents', (req, res) => {
     },
     updatedAt: new Date().toISOString(),
     followUps: newIncident.followUps || []
-  };
+  });
 
   incidents.unshift(created);
-  saveIncidents(incidents);
+  saveIncidents(incidents, { skipFirestore: true });
+  const fsCreateRes = await persistSingleDocToFirestore(created.id, created);
 
-  res.status(201).json({ success: true, incident: created });
+  res.status(201).json({
+    success: true,
+    incident: created,
+    cloudSynced: fsCreateRes.success,
+    quotaExceeded: fsCreateRes.quotaExceeded,
+    cloudError: fsCreateRes.error
+  });
 });
 
-// 3. Update an existing incident (title, status change, follow up, legio ticket) with full sync
+// 3. Update an existing incident (title, status change, follow up, legio ticket) with partial Firestore sync
 app.put('/api/incidents/:id', async (req, res) => {
   try {
     const { id } = req.params;
@@ -587,20 +780,23 @@ app.put('/api/incidents/:id', async (req, res) => {
     let incidents = getIncidents();
     let index = incidents.findIndex((inc: any) => inc.id === id);
 
-    if (index === -1 && serverDb) {
+    if (index === -1 && serverDb && !fullIncident && !serverQuotaExhausted) {
       await syncFromFirestore();
       incidents = getIncidents();
       index = incidents.findIndex((inc: any) => inc.id === id);
     }
 
+    const nowIso = new Date().toISOString();
     let updated: any;
-    if (index === -1) {
+    let existedInLocal = index !== -1;
+
+    if (!existedInLocal) {
       if (fullIncident && typeof fullIncident === 'object') {
         updated = {
           ...fullIncident,
           ...updates,
           id,
-          updatedAt: new Date().toISOString(),
+          updatedAt: nowIso,
         };
         incidents.unshift(updated);
       } else {
@@ -611,21 +807,18 @@ app.put('/api/incidents/:id', async (req, res) => {
         ...incidents[index],
         ...updates,
         id,
-        updatedAt: new Date().toISOString(),
+        updatedAt: nowIso,
       };
       incidents[index] = updated;
     }
 
-    saveIncidents(incidents);
+    saveIncidents(incidents, { skipFirestore: true });
 
-    // Guarantee synchronous Cloud Firestore write when serverDb is active
-    if (serverDb) {
-      try {
-        await setDocServer(docServer(serverDb, INCIDENTS_COLLECTION, id), updated, { merge: true });
-      } catch (fsErr) {
-        console.warn('[Backend] Warning updating single incident in Firestore:', fsErr);
-      }
-    }
+    // Write ONLY modified fields when updating an existing doc so evidenceImages aren't re-uploaded
+    const firestorePayload = existedInLocal
+      ? { ...updates, id, updatedAt: nowIso }
+      : updated;
+    const fsUpdateRes = await persistSingleDocToFirestore(id, firestorePayload);
 
     // If title changed, synchronize linked documents in repository & Firestore
     if (typeof updates.title === 'string' && updates.title.trim()) {
@@ -635,8 +828,10 @@ app.put('/api/incidents/:id', async (req, res) => {
         if (d.assignedIncidentId === id && d.assignedIncidentTitle !== updated.title) {
           d.assignedIncidentTitle = updated.title;
           docsChanged = true;
-          if (serverDb) {
-            setDocServer(docServer(serverDb, 'documents', d.id), { assignedIncidentTitle: updated.title }, { merge: true }).catch(() => {});
+          if (serverDb && !serverQuotaExhausted) {
+            setDocServer(docServer(serverDb, 'documents', d.id), { assignedIncidentTitle: updated.title }, { merge: true }).catch((err: any) => {
+              if (isServerQuotaError(err)) tripServerQuotaBreaker(err);
+            });
           }
         }
       }
@@ -645,7 +840,13 @@ app.put('/api/incidents/:id', async (req, res) => {
       }
     }
 
-    res.json({ success: true, incident: updated });
+    res.json({
+      success: true,
+      incident: updated,
+      cloudSynced: fsUpdateRes.success,
+      quotaExceeded: fsUpdateRes.quotaExceeded,
+      cloudError: fsUpdateRes.error
+    });
   } catch (err: any) {
     console.error('Error in PUT /api/incidents/:id:', err);
     res.status(500).json({ success: false, error: err.message || 'Error al actualizar la novedad.' });
@@ -653,36 +854,49 @@ app.put('/api/incidents/:id', async (req, res) => {
 });
 
 // 4. Delete an incident
-app.delete('/api/incidents/:id', (req, res) => {
+app.delete('/api/incidents/:id', async (req, res) => {
   const { id } = req.params;
   let incidents = getIncidents();
   const filtered = incidents.filter((inc: any) => inc.id !== id);
-  saveIncidents(filtered);
-  if (serverDb) {
-    deleteDocServer(docServer(serverDb, INCIDENTS_COLLECTION, id)).catch(() => {});
+  saveIncidents(filtered, { skipFirestore: true });
+
+  let cloudSynced = false;
+  let quotaExceeded = serverQuotaExhausted;
+  if (serverDb && !serverQuotaExhausted) {
+    try {
+      await deleteDocServer(docServer(serverDb, INCIDENTS_COLLECTION, id));
+      cloudSynced = true;
+    } catch (err: any) {
+      if (isServerQuotaError(err)) {
+        tripServerQuotaBreaker(err);
+        quotaExceeded = true;
+      }
+    }
   }
-  res.json({ success: true, count: filtered.length });
+  res.json({ success: true, count: filtered.length, cloudSynced, quotaExceeded });
 });
 
 // Clear all incidents (start from scratch)
 app.post('/api/incidents/clear', async (req, res) => {
-  saveIncidents([]);
-  if (serverDb) {
-    try {
-      const snap = await getDocsServer(collectionServer(serverDb, INCIDENTS_COLLECTION));
-      const batch = writeBatchServer(serverDb);
-      snap.forEach((d: any) => batch.delete(d.ref));
-      await batch.commit();
-      console.log(`[Backend] Firestore ${INCIDENTS_COLLECTION} collection cleared.`);
-    } catch (err) {
-      console.warn('[Backend] Info al limpiar Firestore:', err);
+  saveIncidents([], { skipFirestore: true });
+  let fsResult: { success: boolean; quotaExceeded?: boolean } = { success: false };
+  if (serverDb && !serverQuotaExhausted) {
+    fsResult = await persistIncidentsBatchToFirestore([], true);
+    if (!fsResult.quotaExceeded && !serverQuotaExhausted) {
+      await setDocServer(
+        docServer(serverDb, 'system', 'matrix_meta'),
+        { updatedAt: new Date().toISOString(), count: 0, mode: 'CLEAR' },
+        { merge: true }
+      ).catch((err: any) => {
+        if (isServerQuotaError(err)) tripServerQuotaBreaker(err);
+      });
     }
   }
-  res.json({ success: true, count: 0, incidents: [] });
+  res.json({ success: true, count: 0, incidents: [], cloudSynced: fsResult.success, quotaExceeded: fsResult.quotaExceeded });
 });
 
 // Append evidence photo to an existing incident
-app.post('/api/incidents/:id/evidence', (req, res) => {
+app.post('/api/incidents/:id/evidence', async (req, res) => {
   try {
     const { id } = req.params;
     let { imageUrl } = req.body;
@@ -702,10 +916,24 @@ app.post('/api/incidents/:id/evidence', (req, res) => {
     if (!Array.isArray(incidents[index].evidenceImages)) {
       incidents[index].evidenceImages = [];
     }
+    const nowIso = new Date().toISOString();
     incidents[index].evidenceImages.push(imageUrl);
-    saveIncidents(incidents);
+    incidents[index].updatedAt = nowIso;
+    saveIncidents(incidents, { skipFirestore: true });
 
-    res.json({ success: true, incident: incidents[index], imageUrl });
+    const fsResult = await persistSingleDocToFirestore(id, {
+      evidenceImages: incidents[index].evidenceImages,
+      updatedAt: nowIso
+    });
+
+    res.json({
+      success: true,
+      incident: incidents[index],
+      imageUrl,
+      cloudSynced: fsResult.success,
+      quotaExceeded: fsResult.quotaExceeded,
+      cloudError: fsResult.error
+    });
   } catch (err: any) {
     console.error('Error in /api/incidents/:id/evidence:', err);
     res.status(500).json({ success: false, error: err.message || 'Error al guardar la imagen.' });
@@ -713,7 +941,7 @@ app.post('/api/incidents/:id/evidence', (req, res) => {
 });
 
 // 5. Batch import (Excel batch ingestion & AI ingestion with automatic pre-update safety backup)
-app.post('/api/incidents/batch', (req, res) => {
+app.post('/api/incidents/batch', async (req, res) => {
   try {
     const { items, keepExisting = true } = req.body;
     if (!Array.isArray(items) || items.length === 0) {
@@ -721,6 +949,8 @@ app.post('/api/incidents/batch', (req, res) => {
     }
 
     const incidents = getIncidents();
+    const usedIds = new Set<string>(keepExisting ? incidents.map((i: any) => i.id) : []);
+    let nextNum = keepExisting ? getNextIncidentNumber(incidents) : 1;
 
     // MANDATORY REQUIREMENT: Always save a persistent safety snapshot BEFORE every batch update
     try {
@@ -736,16 +966,25 @@ app.post('/api/incidents/batch', (req, res) => {
       console.warn('Could not write pre-batch snapshot:', snapErr);
     }
 
+    const nowIso = new Date().toISOString();
     const processed = items.map((item, idx) => {
-      const padNum = String(incidents.length + idx + 1).padStart(3, '0');
+      let assignedId = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : '';
+      if (!assignedId) {
+        while (usedIds.has(`NOV-2026-${String(nextNum).padStart(3, '0')}`)) {
+          nextNum++;
+        }
+        assignedId = `NOV-2026-${String(nextNum).padStart(3, '0')}`;
+        nextNum++;
+      }
+      usedIds.add(assignedId);
       
       // Normalize evidence images if provided as base64
       const normalizedImages = Array.isArray(item.evidenceImages)
         ? item.evidenceImages.map((img: string, imgIdx: number) => persistBase64Image(img, `batch-${idx}-${imgIdx}`))
         : [];
 
-      return {
-        id: item.id || `NOV-2026-${padNum}`,
+      return sanitizeForFirestore({
+        id: assignedId,
         code: item.code || `IA-${Date.now().toString().slice(-4)}-${idx}`,
         mainSection: item.mainSection || 'SEGURIDAD_FISICA',
         subSection: item.subSection || 'SECURITY',
@@ -755,7 +994,7 @@ app.post('/api/incidents/batch', (req, res) => {
         specificLocation: item.specificLocation || 'Área General',
         title: item.title || 'Novedad analizada por IA',
         description: item.description || '',
-        timestamp: item.timestamp || new Date().toISOString(),
+        timestamp: item.timestamp || nowIso,
         month: item.month || 'AGOSTO',
         year: item.year || 2026,
         operator: item.operator || {
@@ -776,26 +1015,30 @@ app.post('/api/incidents/batch', (req, res) => {
           type: 'EXCEL',
           analyzedByAI: true
         },
-        updatedAt: new Date().toISOString(),
-        followUps: item.followUps || []
-      };
+        updatedAt: nowIso,
+        followUps: Array.isArray(item.followUps) ? item.followUps : []
+      });
     });
 
-    let updatedList: any[] = [];
-    if (keepExisting) {
-      // Append new items while keeping all previous data
-      updatedList = [...processed, ...incidents];
-    } else {
-      updatedList = processed;
-    }
+    const updatedList = keepExisting
+      ? deduplicateIncidents([...processed, ...incidents])
+      : deduplicateIncidents(processed);
 
-    saveIncidents(updatedList);
+    saveIncidents(updatedList, { skipFirestore: true });
+    const fsResult = await persistIncidentsBatchToFirestore(
+      keepExisting ? processed : updatedList,
+      !keepExisting
+    );
 
     res.json({ 
       success: true, 
       count: processed.length, 
       total: updatedList.length, 
-      incidents: updatedList 
+      savedItems: processed,
+      incidents: updatedList,
+      cloudSynced: fsResult.success,
+      quotaExceeded: fsResult.quotaExceeded,
+      cloudError: fsResult.error
     });
   } catch (err: any) {
     console.error('Error in /api/incidents/batch:', err);
@@ -804,7 +1047,7 @@ app.post('/api/incidents/batch', (req, res) => {
 });
 
 // Restore full incidents state from a backup or external synchronization
-app.post('/api/incidents/restore', (req, res) => {
+app.post('/api/incidents/restore', async (req, res) => {
   try {
     const { incidents } = req.body;
     if (!Array.isArray(incidents)) {
@@ -817,8 +1060,17 @@ app.post('/api/incidents/restore', (req, res) => {
       fs.writeFileSync(path.join(BACKUPS_DIR, `snapshot-pre-restore-${Date.now()}.json`), JSON.stringify(current, null, 2), 'utf-8');
     } catch { }
 
-    saveIncidents(incidents);
-    res.json({ success: true, count: incidents.length, incidents });
+    const cleaned = deduplicateIncidents(incidents.map((inc) => sanitizeForFirestore(inc)));
+    saveIncidents(cleaned, { skipFirestore: true });
+    const fsResult = await persistIncidentsBatchToFirestore(cleaned, true);
+    res.json({
+      success: true,
+      count: cleaned.length,
+      incidents: cleaned,
+      cloudSynced: fsResult.success,
+      quotaExceeded: fsResult.quotaExceeded,
+      cloudError: fsResult.error
+    });
   } catch (err: any) {
     console.error('Error restoring incidents:', err);
     res.status(500).json({ success: false, error: err.message || 'Error al restaurar novedades.' });
@@ -1211,7 +1463,8 @@ app.post('/api/documents/:id/assign-incident', (req, res) => {
     };
 
     incidents.unshift(newIncident);
-    saveIncidents(incidents);
+    saveIncidents(incidents, { skipFirestore: true });
+    persistSingleDocToFirestore(newIncident.id, newIncident).catch(() => {});
 
     // Update doc record to remember assignment
     docs[docIndex].assignedIncidentId = newId;
@@ -1429,7 +1682,8 @@ Responde con tono profesional de Liderman ("Seguridad y Confianza"). Si ejecutas
                 ]
               };
               incidents.unshift(newInc);
-              saveIncidents(incidents);
+              saveIncidents(incidents, { skipFirestore: true });
+              persistSingleDocToFirestore(newInc.id, newInc).catch(() => {});
               executedActions.push({
                 type: 'CREATE_INCIDENT',
                 incident: newInc,
@@ -1459,14 +1713,15 @@ Responde con tono profesional de Liderman ("Seguridad y Confianza"). Si ejecutas
                   ];
                 }
                 incidents[targetIdx] = updated;
-                saveIncidents(incidents);
+                saveIncidents(incidents, { skipFirestore: true });
+                persistSingleDocToFirestore(updated.id, { ...updates, followUps: updated.followUps, updatedAt: updated.updatedAt }).catch(() => {});
                 if (typeof updates.title === 'string' && updates.title.trim()) {
                   let docsChanged = false;
                   for (const d of documents) {
                     if (d.assignedIncidentId === updated.id && d.assignedIncidentTitle !== updated.title) {
                       d.assignedIncidentTitle = updated.title;
                       docsChanged = true;
-                      if (serverDb) {
+                      if (serverDb && !serverQuotaExhausted) {
                         setDocServer(docServer(serverDb, 'documents', d.id), { assignedIncidentTitle: updated.title }, { merge: true }).catch(() => {});
                       }
                     }
@@ -1484,7 +1739,10 @@ Responde con tono profesional de Liderman ("Seguridad y Confianza"). Si ejecutas
               const initialLen = incidents.length;
               incidents = incidents.filter((i: any) => i.id !== id && i.code !== id);
               if (incidents.length !== initialLen) {
-                saveIncidents(incidents);
+                saveIncidents(incidents, { skipFirestore: true });
+                if (serverDb && !serverQuotaExhausted) {
+                  deleteDocServer(docServer(serverDb, INCIDENTS_COLLECTION, id)).catch(() => {});
+                }
                 executedActions.push({
                   type: 'DELETE_INCIDENT',
                   id,
@@ -1536,7 +1794,8 @@ Responde con tono profesional de Liderman ("Seguridad y Confianza"). Si ejecutas
                   cctvCaseResolved: true
                 };
                 incidents.unshift(newInc);
-                saveIncidents(incidents);
+                saveIncidents(incidents, { skipFirestore: true });
+                persistSingleDocToFirestore(newInc.id, newInc).catch(() => {});
                 doc.assignedIncidentId = newId;
                 doc.assignedIncidentTitle = newInc.title;
                 saveDocuments(documents);
@@ -1549,7 +1808,10 @@ Responde con tono profesional de Liderman ("Seguridad y Confianza"). Si ejecutas
               }
             } else if (act.type === 'CLEAR_INCIDENTS') {
               incidents = [];
-              saveIncidents(incidents);
+              saveIncidents(incidents, { skipFirestore: true });
+              if (serverDb && !serverQuotaExhausted) {
+                persistIncidentsBatchToFirestore([], true).catch(() => {});
+              }
               executedActions.push({
                 type: 'CLEAR_INCIDENTS',
                 summary: '✓ Base de datos de novedades limpiada exitosamente.'
